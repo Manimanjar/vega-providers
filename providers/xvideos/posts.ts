@@ -289,13 +289,22 @@ async function parseVideoGrid(options) {
       var duration = $el.find(".duration, .video-duration").first().text().trim();
       var durationSec = 0;
       if (duration) {
-        var minMatch = duration.match(/(\d+)\s*min/i);
-        var secMatch = duration.match(/(\d+)\s*sec/i);
-        var hourMatch = duration.match(/(\d+)\s*h/i);
-        if (hourMatch) durationSec += parseInt(hourMatch[1], 10) * 3600;
-        if (minMatch) durationSec += parseInt(minMatch[1], 10) * 60;
-        if (secMatch) durationSec += parseInt(secMatch[1], 10);
+        var hmsMatch = duration.match(/(\d+):(\d{1,2}):(\d{2})/);
+        var msMatch = duration.match(/(\d+):(\d{2})/);
+        if (hmsMatch) {
+          durationSec = parseInt(hmsMatch[1], 10) * 3600 + parseInt(hmsMatch[2], 10) * 60 + parseInt(hmsMatch[3], 10);
+        } else if (msMatch) {
+          durationSec = parseInt(msMatch[1], 10) * 60 + parseInt(msMatch[2], 10);
+        } else {
+          var minMatch = duration.match(/(\d+)\s*min/i);
+          var secMatch = duration.match(/(\d+)\s*sec/i);
+          var hourMatch = duration.match(/(\d+)\s*h/i);
+          if (hourMatch) durationSec += parseInt(hourMatch[1], 10) * 3600;
+          if (minMatch) durationSec += parseInt(minMatch[1], 10) * 60;
+          if (secMatch) durationSec += parseInt(secMatch[1], 10);
+        }
       }
+      if (durationSec > 0 && durationSec < 120) return;
       var hdTag = $el.find(".video-hd-mark").first().text().trim();
       // Vega's card shows only ONE badge (cornerTag wins over tag), so
       // the duration was invisible whenever a quality tag existed.
@@ -736,7 +745,7 @@ const getPostsImpl = async function (params) {
 // and the rest are reachable from its detail. See providers/series.ts.
 export const getPosts = async function (params) {
   var posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 const getSearchPostsImpl = async function (params) {
@@ -810,5 +819,5 @@ const getSearchPostsImpl = async function (params) {
 // Parts grouping, same as getPosts above.
 export const getSearchPosts = async function (params) {
   var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };

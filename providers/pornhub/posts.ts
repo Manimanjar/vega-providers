@@ -343,6 +343,7 @@ async function searchApi(query, page, opts) {
           }
 
           var durationSec = parseApiDuration(v.duration);
+          if (durationSec > 0 && durationSec < 120) continue;
           var durationText = formatDuration(durationSec) || v.duration || undefined;
           posts.push({
             title: title,
@@ -657,7 +658,7 @@ const getPostsImpl = async function (params) {
 
 export const getPosts = async function (params) {
   var posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 const getSearchPostsImpl = async function (params) {
@@ -719,5 +720,5 @@ const getSearchPostsImpl = async function (params) {
 
 export const getSearchPosts = async function (params) {
   var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };

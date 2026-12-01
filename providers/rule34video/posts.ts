@@ -1023,7 +1023,7 @@ const getPostsImpl = async function (params) {
 // and the rest are reachable from its detail. See providers/series.ts.
 export const getPosts = async function (params) {
   var posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 const getSearchPostsImpl = async function (params) {
@@ -1103,5 +1103,5 @@ const getSearchPostsImpl = async function (params) {
 // Parts grouping, same as getPosts above.
 export const getSearchPosts = async function (params) {
   var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };

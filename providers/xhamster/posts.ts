@@ -4,6 +4,7 @@ import config from "../categories.config.json";
 import {
   getPooledCategoryPage,
   getPooledSearchPage,
+  keepLongEnough,
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
 import { groupSeriesPosts } from "../series";
@@ -171,8 +172,9 @@ function parseVideoEntries(
       link,
       image,
       tag: durationText || undefined,
+      _dur: duration,
       cornerTag: durationText || undefined,
-    });
+    } as any);
   }
   return posts;
 }
@@ -438,7 +440,7 @@ export const getPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 const getSearchPostsImpl = async function ({
@@ -489,7 +491,7 @@ export const getSearchPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 async function dedupeAcrossPages(

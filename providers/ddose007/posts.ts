@@ -67,7 +67,7 @@ function parseVideoBlocks($, baseUrl: string): Post[] {
     if (!title || title.length < 2) return;
 
     const tag = durationEl.text().trim() || undefined;
-    const cornerTag = viewsEl.text().trim() || undefined;
+    const cornerTag = tag;
 
     posts.push({
       title,

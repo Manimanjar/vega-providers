@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.4
+// @vega-version 1.0.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -572,7 +572,7 @@ function parseVideoBlocks($, baseUrl) {
     title = title.replace(/\s+/g, " ").trim();
     if (!title || title.length < 2) return;
     const tag = durationEl.text().trim() || void 0;
-    const cornerTag = viewsEl.text().trim() || void 0;
+    const cornerTag = tag;
     posts.push({
       title,
       link,

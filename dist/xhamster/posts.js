@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.3
+// @vega-version 1.0.4
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -659,7 +659,7 @@ async function getPooledCategoryPage(opts) {
         break;
       }
     }
-    return result;
+    return keepLongEnough(result);
   } catch (e) {
     var fallback = await fetchTermPage(Math.max(1, page)) || [];
     return fallback.slice(0, PAGE);
@@ -815,7 +815,7 @@ async function getPooledSearchPage(opts) {
       pageEnds,
       ts: now
     });
-    return slice;
+    return keepLongEnough(slice);
   } catch (e) {
     if (typeof fetchSitePage === "function") {
       var fallback = await fetchSitePage(page) || [];
@@ -986,6 +986,34 @@ function dedupePosts(posts) {
     out.push(p);
   }
   return out;
+}
+function parsePostDurationSeconds(p) {
+  if (!p) return 0;
+  if (typeof p._dur === "number" && p._dur > 0) return p._dur;
+  var text = String(p.tag || p.cornerTag || "");
+  if (!text) return 0;
+  var hms = text.match(/\b(\d+):(\d{1,2}):(\d{2})\b/);
+  if (hms) {
+    return parseInt(hms[1], 10) * 3600 + parseInt(hms[2], 10) * 60 + parseInt(hms[3], 10);
+  }
+  var ms = text.match(/\b(\d+):(\d{2})\b/);
+  if (ms) {
+    return parseInt(ms[1], 10) * 60 + parseInt(ms[2], 10);
+  }
+  var total = 0;
+  var h = text.match(/(\d+)\s*h/i);
+  var m = text.match(/(\d+)\s*min/i);
+  var s = text.match(/(\d+)\s*sec/i);
+  if (h) total += parseInt(h[1], 10) * 3600;
+  if (m) total += parseInt(m[1], 10) * 60;
+  if (s) total += parseInt(s[1], 10);
+  return total;
+}
+function keepLongEnough(posts) {
+  return (posts || []).filter(function(p) {
+    var d = parsePostDurationSeconds(p);
+    return d === 0 || d >= 120;
+  });
 }
 
 // providers/series.ts
@@ -1350,6 +1378,7 @@ function parseVideoEntries(html, baseUrl, requireLoggedIn = false) {
       link,
       image,
       tag: durationText || void 0,
+      _dur: duration,
       cornerTag: durationText || void 0
     });
   }
@@ -1552,7 +1581,7 @@ var getPostsImpl = async function({
 };
 var getPosts = async function(params) {
   const posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 var getSearchPostsImpl = async function({
   searchQuery,
@@ -1586,7 +1615,7 @@ var getSearchPostsImpl = async function({
 };
 var getSearchPosts = async function(params) {
   const posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 async function dedupeAcrossPages(kvStore, key, posts, page) {
   if (page === 1) {

@@ -4,6 +4,7 @@ import config from "../categories.config.json";
 import {
   getPooledCategoryPage,
   getPooledSearchPage,
+  keepLongEnough,
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
 import { groupSeriesPosts } from "../series";
@@ -97,6 +98,18 @@ function parseCards($: any, baseUrl: string): Post[] {
     }
 
     const durationText = durationSpan || (/\d+:\d+/.test(viText) ? viText.match(/\d+:\d+/)?.[0] || "" : "");
+    let durationSec = 0;
+    if (durationText) {
+      const hms = durationText.match(/(\d+):(\d{1,2}):(\d{2})/);
+      const ms = durationText.match(/(\d+):(\d{2})/);
+      if (hms) {
+        durationSec = parseInt(hms[1], 10) * 3600 + parseInt(hms[2], 10) * 60 + parseInt(hms[3], 10);
+      } else if (ms) {
+        durationSec = parseInt(ms[1], 10) * 60 + parseInt(ms[2], 10);
+      }
+    }
+    if (durationSec > 0 && durationSec < 120) return;
+
     const cornerTag = durationText
       ? badge
         ? `${durationText} • ${badge}`
@@ -109,8 +122,9 @@ function parseCards($: any, baseUrl: string): Post[] {
         link: fullLink,
         image: finalImage,
         tag: durationText || badge || undefined,
+        _dur: durationSec,
         cornerTag,
-      });
+      } as any);
     }
   });
 
@@ -332,7 +346,7 @@ export const getPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
 const getSearchPostsImpl = async function ({
@@ -388,5 +402,5 @@ export const getSearchPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(posts || []);
+  return groupSeriesPosts(keepLongEnough(posts || []));
 };
