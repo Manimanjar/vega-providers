@@ -1,10 +1,28 @@
 import { Post, ProviderContext } from "../types";
 import { getBaseUrl, recordRedirect } from "./domain";
+import config from "../categories.config.json";
+import {
+  getPooledCategoryPage,
+  getPooledSearchPage,
+  THREE_D_KEYWORD_STRINGS,
+} from "../threeD";
+import { groupSeriesPosts } from "../series";
 
 "use strict";
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+function normalizeCookie(raw: any): string {
+  return String(raw || "")
+    .replace(/^cookie\s*:\s*/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+}
+
+function getConfigCategory(filter: string) {
+  return config.categories.find((c) => c.filter === filter);
+}
 
 export function upgradeFaphouseImageUrl(
   src: string,
@@ -103,15 +121,64 @@ async function getCookieHeader(kvStore: any): Promise<string> {
   let sessionCookie = "";
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      sessionCookie = (await kvStore.get("sessionCookie")) || "";
+      sessionCookie = normalizeCookie(await kvStore.get("sessionCookie"));
     } catch (e) {}
   }
   return sessionCookie
-    ? `siteMode=desktop; locale=en; ${String(sessionCookie).trim()}`
+    ? `siteMode=desktop; locale=en; ${sessionCookie}`
     : "siteMode=desktop; locale=en;";
 }
 
-export const getPosts = async function ({
+async function fetchPath(
+  axios: any,
+  cheerio: any,
+  kvStore: any,
+  baseUrl: string,
+  finalPath: string,
+  signal?: AbortSignal
+): Promise<Post[]> {
+  const requestUrl = `${baseUrl}${finalPath.startsWith("/") ? "" : "/"}${finalPath}`;
+  try {
+    const cookieHeader = await getCookieHeader(kvStore);
+    const res = await axios.get(requestUrl, {
+      headers: {
+        "User-Agent": DEFAULT_USER_AGENT,
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        Referer: `${baseUrl}/`,
+        Cookie: cookieHeader,
+      },
+      signal,
+      timeout: 10000,
+      maxRedirects: 3,
+    });
+
+    if (res.request && res.request.responseURL) {
+      await recordRedirect(kvStore, requestUrl, res.request.responseURL);
+    }
+
+    const html = res.data || "";
+    const $ = cheerio.load(html);
+    return parseCards($, baseUrl);
+  } catch (err) {
+    return [];
+  }
+}
+
+async function fetchSearchTerm(
+  axios: any,
+  cheerio: any,
+  kvStore: any,
+  baseUrl: string,
+  term: string,
+  page: number,
+  signal?: AbortSignal
+): Promise<Post[]> {
+  const p = Math.max(1, page || 1);
+  const path = `/search/videos?q=${encodeURIComponent(term)}${p > 1 ? `&page=${p}` : ""}`;
+  return fetchPath(axios, cheerio, kvStore, baseUrl, path, signal);
+}
+
+const getPostsImpl = async function ({
   filter,
   page,
   signal,
@@ -133,21 +200,116 @@ export const getPosts = async function ({
     } catch (e) {}
   }
 
-  let path = "/videos";
+  const configCat = getConfigCategory(filter);
+
   if (only3D) {
     if (!filter || filter === "trending" || filter === "homepage" || filter === "/c/3d/videos") {
-      path = "/c/3d/videos";
-    } else {
-      const catSlug = filter
-        .replace(/^\/c\//, "")
-        .replace(/\/videos.*$/, "")
-        .replace(/^(?:genre|tag):/, "")
-        .replace(/^\//, "")
-        .replace(/[-_]+/g, " ")
-        .trim();
-      path = `/search/videos?q=${encodeURIComponent(catSlug ? `${catSlug} 3d` : "3d")}`;
+      return getPooledSearchPage({
+        kvStore,
+        query: "faphouse_3d_home",
+        page: p,
+        terms: THREE_D_KEYWORD_STRINGS,
+        fetchTermPage: (term: string, sp: number) =>
+          fetchSearchTerm(axios, cheerio, kvStore, baseUrl, term, sp, signal),
+      });
     }
-  } else if (!filter || filter === "trending" || filter === "homepage") {
+
+    if (configCat && Array.isArray(configCat.xvideosQueries) && configCat.xvideosQueries.length > 0) {
+      const catTerms: string[] = [];
+      for (const q of configCat.xvideosQueries) {
+        const clean = String(q || "").replace(/\+/g, " ").trim();
+        if (clean) {
+          catTerms.push(`${clean} 3d`);
+          catTerms.push(`${clean} animation`);
+        }
+      }
+      return getPooledSearchPage({
+        kvStore,
+        query: `faphouse_3d_cat_${filter}`,
+        page: p,
+        terms: catTerms,
+        fetchTermPage: (term: string, sp: number) =>
+          fetchSearchTerm(axios, cheerio, kvStore, baseUrl, term, sp, signal),
+      });
+    }
+
+    const catSlug = filter
+      .replace(/^\/c\//, "")
+      .replace(/\/videos.*$/, "")
+      .replace(/^(?:genre|tag):/, "")
+      .replace(/^\//, "")
+      .replace(/[-_]+/g, " ")
+      .trim();
+    const catTerms = catSlug ? [`${catSlug} 3d`, `${catSlug} animation`] : THREE_D_KEYWORD_STRINGS;
+    return getPooledSearchPage({
+      kvStore,
+      query: `faphouse_3d_slug_${catSlug || "all"}`,
+      page: p,
+      terms: catTerms,
+      fetchTermPage: (term: string, sp: number) =>
+        fetchSearchTerm(axios, cheerio, kvStore, baseUrl, term, sp, signal),
+    });
+  }
+
+  // Normal mode (3D toggle OFF): blood-relation multi-query categories use pooled pagination
+  if (configCat && configCat.mode === "keep_existing") {
+    return fetchSearchTerm(axios, cheerio, kvStore, baseUrl, "family", p, signal);
+  }
+
+  if (configCat && configCat.mode === "multi_query") {
+    const queries = Array.isArray(configCat.xvideosQueries) ? configCat.xvideosQueries : [];
+    if (queries.length === 0) return [];
+
+    const distinctQueries: string[] = [];
+    const seenTerms = new Set<string>();
+    for (const q of queries) {
+      const clean = String(q || "").replace(/\+/g, " ").trim().toLowerCase();
+      if (clean && !seenTerms.has(clean)) {
+        seenTerms.add(clean);
+        distinctQueries.push(clean);
+      }
+    }
+
+    const fetchTermPage = async (tp: number) => {
+      if (distinctQueries.length === 0) return [];
+      const pageIndex = Math.max(0, tp - 1);
+      const batchSize = 3;
+      const numBatches = Math.max(1, Math.ceil(distinctQueries.length / batchSize));
+      const batchIdx = pageIndex % numBatches;
+      const sitePage = Math.floor(pageIndex / numBatches) + 1;
+      const startIdx = batchIdx * batchSize;
+      let selected = distinctQueries.slice(startIdx, startIdx + batchSize);
+      if (selected.length < batchSize && distinctQueries.length > selected.length) {
+        selected = selected.concat(distinctQueries.slice(0, batchSize - selected.length));
+      }
+
+      const groups = await Promise.all(
+        selected.map((term) =>
+          fetchSearchTerm(axios, cheerio, kvStore, baseUrl, term, sitePage, signal)
+        )
+      );
+
+      const merged: Post[] = [];
+      let maxLen = 0;
+      for (const g of groups) maxLen = Math.max(maxLen, g.length);
+      for (let i = 0; i < maxLen; i++) {
+        for (const g of groups) {
+          if (g[i]) merged.push(g[i]);
+        }
+      }
+      return merged;
+    };
+
+    return getPooledCategoryPage({
+      kvStore,
+      filter: `faphouse_${filter}`,
+      page: p,
+      fetchTermPage,
+    });
+  }
+
+  let path = "/videos";
+  if (!filter || filter === "trending" || filter === "homepage") {
     path = p === 1 ? "/" : "/videos";
   } else if (filter.startsWith("/")) {
     path = filter;
@@ -160,35 +322,20 @@ export const getPosts = async function ({
 
   const sep = path.includes("?") ? "&" : "?";
   const finalPath = p > 1 ? `${path}${sep}page=${p}` : path;
-  const requestUrl = `${baseUrl}${finalPath.startsWith("/") ? "" : "/"}${finalPath}`;
-
-  try {
-    const cookieHeader = await getCookieHeader(kvStore);
-    const res = await axios.get(requestUrl, {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: `${baseUrl}/`,
-        Cookie: cookieHeader,
-      },
-      signal,
-      timeout: 10000,
-      maxRedirects: 3,
-    });
-
-    if (res.request && res.request.responseURL) {
-      await recordRedirect(kvStore, requestUrl, res.request.responseURL);
-    }
-
-    const html = res.data || "";
-    const $ = cheerio.load(html);
-    return parseCards($, baseUrl);
-  } catch (err) {
-    return [];
-  }
+  return fetchPath(axios, cheerio, kvStore, baseUrl, finalPath, signal);
 };
 
-export const getSearchPosts = async function ({
+export const getPosts = async function (params: {
+  filter: string;
+  page: number;
+  signal?: AbortSignal;
+  providerContext: ProviderContext;
+}): Promise<Post[]> {
+  const posts = await getPostsImpl(params);
+  return groupSeriesPosts(posts || []);
+};
+
+const getSearchPostsImpl = async function ({
   searchQuery,
   page,
   signal,
@@ -203,7 +350,7 @@ export const getSearchPosts = async function ({
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
 
-  let query = (searchQuery || "").trim();
+  const query = (searchQuery || "").trim();
   if (!query) return [];
 
   let only3D = false;
@@ -212,39 +359,34 @@ export const getSearchPosts = async function ({
       only3D = !!(await kvStore.get("only3D"));
     } catch (e) {}
   }
-  if (only3D && !/\b3d\b/i.test(query)) {
-    query = `${query} 3d`;
-  }
 
-  let finalPath = `/search/videos?q=${encodeURIComponent(query)}`;
-  if (p > 1) {
-    finalPath += `&page=${p}`;
-  }
-
-  const requestUrl = `${baseUrl}${finalPath}`;
-
-  try {
-    const cookieHeader = await getCookieHeader(kvStore);
-    const res = await axios.get(requestUrl, {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: `${baseUrl}/`,
-        Cookie: cookieHeader,
-      },
-      signal,
-      timeout: 10000,
-      maxRedirects: 3,
+  if (only3D) {
+    const terms = THREE_D_KEYWORD_STRINGS.map((kw: string) => `${query} ${kw}`);
+    return getPooledSearchPage({
+      kvStore,
+      query: `faphouse_3d:${query}`,
+      page: p,
+      terms,
+      fetchTermPage: (term: string, sp: number) =>
+        fetchSearchTerm(axios, cheerio, kvStore, baseUrl, term, sp, signal),
     });
-
-    if (res.request && res.request.responseURL) {
-      await recordRedirect(kvStore, requestUrl, res.request.responseURL);
-    }
-
-    const html = res.data || "";
-    const $ = cheerio.load(html);
-    return parseCards($, baseUrl);
-  } catch (err) {
-    return [];
   }
+
+  return getPooledSearchPage({
+    kvStore,
+    query: `faphouse:${query}`,
+    page: p,
+    fetchSitePage: (sp: number) =>
+      fetchSearchTerm(axios, cheerio, kvStore, baseUrl, query, sp, signal),
+  });
+};
+
+export const getSearchPosts = async function (params: {
+  searchQuery: string;
+  page: number;
+  signal?: AbortSignal;
+  providerContext: ProviderContext;
+}): Promise<Post[]> {
+  const posts = await getSearchPostsImpl(params);
+  return groupSeriesPosts(posts || []);
 };

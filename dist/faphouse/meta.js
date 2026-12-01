@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.1
+// @vega-version 1.0.2
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -161,6 +161,503 @@ async function recordRedirect(kvStore, requestedUrl, finalUrl) {
   } catch (e) {
   }
 }
+
+// providers/categories.config.json
+var categories_config_default = {
+  categories: [
+    {
+      filter: "homepage",
+      mode: "random_feed",
+      rule34Tags: [],
+      title: "Homepage",
+      xvideosQueries: []
+    },
+    {
+      filter: "family",
+      mode: "keep_existing",
+      rule34Tags: [
+        "family",
+        "stepfamily",
+        "step_family"
+      ],
+      title: "Family",
+      xvideosQueries: [
+        "family",
+        "stepfamily",
+        "step+family"
+      ]
+    },
+    {
+      filter: "incest",
+      mode: "multi_query",
+      rule34Tags: [
+        "incest",
+        "family",
+        "taboo"
+      ],
+      title: "Incest",
+      xvideosQueries: [
+        "taboo",
+        "stepfamily",
+        "taboo+family"
+      ]
+    },
+    {
+      filter: "rel_sister",
+      mode: "multi_query",
+      rule34Tags: [
+        "sister",
+        "stepsister",
+        "cousin",
+        "sis",
+        "stepsis",
+        "older_sister",
+        "younger_sister",
+        "twin_sister",
+        "cousin_sister",
+        "cousin_sis",
+        "step_sister",
+        "sisters",
+        "stepsisters",
+        "cousins",
+        "sister-in-law",
+        "step_sister_in_law"
+      ],
+      title: "Sister",
+      xvideosQueries: [
+        "sister",
+        "stepsister",
+        "cousin",
+        "stepsis",
+        "sis",
+        "big+sister",
+        "little+sister",
+        "twin+sister",
+        "cousin+sis",
+        "cousin+sister",
+        "cousin+stepsis",
+        "cousin+step+sister",
+        "step+sister",
+        "sisters",
+        "stepsisters",
+        "cousins",
+        "sister+in+law",
+        "step+sister+in+law"
+      ]
+    },
+    {
+      filter: "rel_brother",
+      mode: "multi_query",
+      rule34Tags: [
+        "brother",
+        "stepbrother",
+        "cousin_brother",
+        "bro",
+        "stepbro",
+        "older_brother",
+        "younger_brother",
+        "cousin_bro",
+        "step_brother",
+        "brother-in-law",
+        "brothers",
+        "stepbrothers"
+      ],
+      title: "Brother",
+      xvideosQueries: [
+        "brother",
+        "stepbrother",
+        "cousin+brother",
+        "stepbro",
+        "bro",
+        "big+brother",
+        "younger+brother",
+        "cousin+bro",
+        "cousin+stepbrother",
+        "step+brother",
+        "brother+in+law",
+        "brothers",
+        "stepbrothers"
+      ]
+    },
+    {
+      filter: "rel_mom",
+      mode: "multi_query",
+      rule34Tags: [
+        "mother",
+        "mom",
+        "stepmother",
+        "stepmom",
+        "mommy",
+        "mother_and_son",
+        "cousin_mom",
+        "cousin_mother",
+        "step_mother",
+        "step_mom",
+        "mother-in-law",
+        "moms",
+        "mothers",
+        "stepmoms",
+        "stepmothers"
+      ],
+      title: "Mom",
+      xvideosQueries: [
+        "mom",
+        "mother",
+        "stepmom",
+        "stepmother",
+        "mommy",
+        "mama",
+        "cousin+mom",
+        "cousin+mother",
+        "step+mother",
+        "step+mom",
+        "mother+in+law",
+        "moms",
+        "mothers",
+        "stepmoms",
+        "stepmothers",
+        "maa"
+      ]
+    },
+    {
+      filter: "rel_daughter",
+      mode: "multi_query",
+      rule34Tags: [
+        "daughter",
+        "stepdaughter",
+        "father_and_daughter",
+        "mother_and_daughter",
+        "cousin_daughter",
+        "step_daughter",
+        "daughter-in-law",
+        "in_laws",
+        "in_law",
+        "daughters",
+        "stepdaughters",
+        "granddaughter",
+        "granddaughters"
+      ],
+      title: "Daughter",
+      xvideosQueries: [
+        "daughter",
+        "stepdaughter",
+        "daddy+daughter",
+        "cousin+daughter",
+        "step+daughter",
+        "daughter+in+law",
+        "in+laws",
+        "in+law",
+        "daughters",
+        "stepdaughters",
+        "granddaughter",
+        "granddaughters"
+      ]
+    },
+    {
+      filter: "rel_father",
+      mode: "multi_query",
+      rule34Tags: [
+        "father",
+        "dad",
+        "stepfather",
+        "stepdad",
+        "daddy",
+        "cousin_dad",
+        "cousin_father",
+        "step_father",
+        "father-in-law",
+        "fathers",
+        "stepfathers",
+        "papa"
+      ],
+      title: "Father",
+      xvideosQueries: [
+        "father",
+        "dad",
+        "stepdad",
+        "stepfather",
+        "daddy",
+        "cousin+dad",
+        "cousin+father",
+        "step+father",
+        "father+in+law",
+        "fathers",
+        "stepfathers",
+        "papa",
+        "paa"
+      ]
+    },
+    {
+      filter: "rel_aunt",
+      mode: "multi_query",
+      rule34Tags: [
+        "aunt",
+        "auntie",
+        "aunty",
+        "stepaunt",
+        "aunt_and_nephew",
+        "cousin_aunt",
+        "cousin_auntie",
+        "step_aunt",
+        "aunts"
+      ],
+      title: "Aunt",
+      xvideosQueries: [
+        "aunt",
+        "auntie",
+        "aunty",
+        "stepaunt",
+        "cousin+aunt",
+        "cousin+auntie",
+        "step+aunt",
+        "aunts",
+        "stepaunts"
+      ]
+    },
+    {
+      filter: "rel_grandma",
+      mode: "multi_query",
+      rule34Tags: [
+        "grandma",
+        "grandmother",
+        "granny",
+        "grand_mother",
+        "grannies",
+        "grandmothers",
+        "grandmas",
+        "step_grandma"
+      ],
+      title: "Grandma",
+      xvideosQueries: [
+        "grandma",
+        "grandmother",
+        "granny",
+        "grand+mother",
+        "grannies",
+        "grandmama",
+        "grandmothers",
+        "grandmas",
+        "step+grandma"
+      ]
+    },
+    {
+      filter: "rel_grandpa",
+      mode: "multi_query",
+      rule34Tags: [
+        "grandpa",
+        "grandfather",
+        "grand_father",
+        "grandpas",
+        "grandfathers",
+        "step_grandpa"
+      ],
+      title: "Grandpa",
+      xvideosQueries: [
+        "grandpa",
+        "grandfather",
+        "grand+father",
+        "grandad",
+        "grandpapa",
+        "grandpas",
+        "grandfathers",
+        "step+grandpa"
+      ]
+    },
+    {
+      filter: "rel_son",
+      mode: "multi_query",
+      rule34Tags: [
+        "son",
+        "stepson",
+        "step_son",
+        "sons",
+        "stepsons",
+        "grandson",
+        "grandsons"
+      ],
+      title: "Son",
+      xvideosQueries: [
+        "son",
+        "stepson",
+        "step+son",
+        "sons",
+        "stepsons",
+        "grandson",
+        "grandsons"
+      ]
+    },
+    {
+      filter: "rel_other",
+      mode: "multi_query",
+      rule34Tags: [
+        "uncle",
+        "niece",
+        "nephew",
+        "uncles",
+        "nieces",
+        "nephews",
+        "step_uncle",
+        "step_nephew",
+        "step_niece"
+      ],
+      title: "Other",
+      xvideosQueries: [
+        "uncle",
+        "niece",
+        "nephew",
+        "uncles",
+        "nieces",
+        "nephews",
+        "step+uncle",
+        "step+nephew",
+        "step+niece",
+        "grandparent"
+      ]
+    }
+  ]
+};
+
+// providers/threeD.ts
+var THREE_D_KEYWORDS = [
+  { kw: "3d", tier: 1 },
+  { kw: "animation", tier: 1 },
+  { kw: "gameplay", tier: 1 },
+  { kw: "walkthrough", tier: 1 },
+  { kw: "cg", tier: 1 },
+  { kw: "cgi", tier: 1 },
+  { kw: "sfm", tier: 1 },
+  { kw: "mmd", tier: 1 },
+  { kw: "blender", tier: 1 },
+  { kw: "daz3d", tier: 1 },
+  { kw: "vfx", tier: 2 },
+  { kw: "sfx", tier: 2 },
+  { kw: "fx", tier: 2 },
+  { kw: "3d animation", tier: 1 },
+  { kw: "3d cartoon", tier: 1 },
+  { kw: "3d hentai", tier: 1 },
+  { kw: "cartoon", tier: 3 }
+];
+var THREE_D_KEYWORD_STRINGS = THREE_D_KEYWORDS.map(function(k) {
+  return k.kw;
+});
+function normalizeText(s) {
+  return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function buildCategoryTerms() {
+  var out = [];
+  var categories = categories_config_default && categories_config_default.categories || [];
+  for (var i = 0; i < categories.length; i++) {
+    var c = categories[i];
+    var terms = [];
+    var seen = {};
+    var push = function(t) {
+      var n = normalizeText(String(t).replace(/\+/g, " "));
+      if (n && !seen[n]) {
+        seen[n] = true;
+        terms.push(n);
+      }
+      var words = n ? n.split(" ") : [];
+      if (words.length > 0) {
+        var last = words[words.length - 1];
+        var plural = null;
+        if (last.length >= 3 && last.charAt(last.length - 1) !== "s") {
+          if (last.charAt(last.length - 1) === "y" && last.length >= 2 && "aeiou".indexOf(last.charAt(last.length - 2)) === -1) {
+            plural = last.slice(0, -1) + "ies";
+          } else {
+            plural = last + "s";
+          }
+        }
+        if (plural) {
+          words[words.length - 1] = plural;
+          var pn = words.join(" ");
+          if (!seen[pn]) {
+            seen[pn] = true;
+            terms.push(pn);
+          }
+        }
+      }
+    };
+    (c.xvideosQueries || []).forEach(push);
+    (c.rule34Tags || []).forEach(push);
+    if (c.filter === "family") {
+      push("family");
+      push("stepfamily");
+      push("step family");
+    }
+    if (c.filter === "rel_mom") {
+      push("milf");
+    }
+    if (c.filter === "incest") {
+      push("incest");
+      push("family");
+      push("stepfamily");
+      push("step family");
+    }
+    if (c.filter === "rel_sister") {
+      push("bigsis");
+      push("big sis");
+      push("lilsis");
+      push("lil sis");
+      push("little sis");
+      push("step sis");
+      push("cousin");
+      push("cousin sis");
+      push("cousin sister");
+      push("cousin stepsis");
+      push("cousin step sister");
+      push("cousin stepsister");
+      push("cousin step sis");
+    }
+    if (c.filter === "rel_brother") {
+      push("bigbro");
+      push("big bro");
+      push("lilbro");
+      push("lil bro");
+      push("little bro");
+      push("step bro");
+      push("cousin brother");
+      push("cousin bro");
+      push("cousin stepbrother");
+      push("cousin step brother");
+      push("cousin stepbro");
+      push("cousin step bro");
+    }
+    if (c.filter === "rel_mom") {
+      push("cousin mom");
+      push("cousin mother");
+      push("cousin stepmom");
+      push("cousin stepmother");
+    }
+    if (c.filter === "rel_daughter") {
+      push("cousin daughter");
+      push("cousin stepdaughter");
+    }
+    if (c.filter === "rel_father") {
+      push("cousin dad");
+      push("cousin father");
+      push("cousin stepdad");
+      push("cousin stepfather");
+      push("cousin daddy");
+    }
+    if (c.filter === "rel_aunt") {
+      push("cousin aunt");
+      push("cousin auntie");
+      push("cousin aunty");
+      push("cousin stepaunt");
+    }
+    var xvPrimary = c.filter === "family" ? "family" : c.xvideosQueries && c.xvideosQueries[0] || "";
+    var r34Primary = c.filter === "family" ? "family" : c.rule34Tags && c.rule34Tags[0] || "";
+    out.push({
+      filter: c.filter,
+      title: c.title,
+      terms,
+      xvPrimary: String(xvPrimary).replace(/\+/g, " "),
+      r34Primary: String(r34Primary)
+    });
+  }
+  return out;
+}
+var CATEGORY_TERMS = buildCategoryTerms();
 
 // providers/faphouse/posts.ts
 function upgradeFaphouseImageUrl(src, srcset, posterSrc) {

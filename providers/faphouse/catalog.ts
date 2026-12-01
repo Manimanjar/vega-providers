@@ -1,5 +1,12 @@
+import config from "../categories.config.json";
+
+const RELATION_CATEGORIES = config.categories
+  .filter((c) => c.filter !== "homepage")
+  .map((c) => ({ title: c.title, filter: c.filter }));
+
 export const catalog = [
   { title: "Trending", filter: "trending" },
+  ...RELATION_CATEGORIES,
   { title: "Best Rated", filter: "/best" },
   { title: "Latest Videos", filter: "/videos?sort=recent" },
   { title: "3D Videos", filter: "/c/3d/videos" },

@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.2
+// @vega-version 1.0.3
 "use strict";
 "use strict";
 var __defProp = Object.defineProperty;

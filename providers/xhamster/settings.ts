@@ -1,9 +1,16 @@
 import { ProviderContext, SettingsField } from "../types";
+import { getBaseUrl } from "./domain";
 
 "use strict";
 
-const DEFAULT_BASE_URL = "https://xhamster.com";
 const CHECK_TIMEOUT_MS = 8000;
+
+function normalizeCookie(raw: any): string {
+  return String(raw || "")
+    .replace(/^cookie\s*:\s*/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+}
 
 // The session cookie the user pasted in the settings (kvStore key
 // "sessionCookie"). Empty when the user never pasted one (guest mode).
@@ -11,36 +18,34 @@ async function getSessionCookie(kvStore: any): Promise<string> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const v = await kvStore.get("sessionCookie");
-      return String(v || "").trim();
+      return normalizeCookie(v);
     } catch (e) {}
   }
   return "";
 }
 
-async function getBaseUrlOverride(kvStore: any): Promise<string> {
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      const v = await kvStore.get("baseUrlOverride");
-      const clean = String(v || "").trim().replace(/\/+$/, "");
-      if (clean) return clean;
-    } catch (e) {}
+function extractLoggedInUser(html: string): { loggedIn: boolean; username: string } {
+  const userStart = html.indexOf('"user":{"modelName":"userModel"');
+  if (userStart < 0) return { loggedIn: false, username: "" };
+
+  const window = html.slice(userStart, userStart + 900);
+  const idMatch = window.match(/"id"\s*:\s*(\d+)/);
+  const id = idMatch ? Number(idMatch[1]) : 0;
+  const isRetired = /"retired"\s*:\s*true/i.test(window);
+  const isGuest = /"isGuest"\s*:\s*true/i.test(window);
+  const nameMatch = window.match(/"name"\s*:\s*"([^"]+)"/);
+  const username = nameMatch ? nameMatch[1].trim() : "";
+
+  if (!id || id <= 0 || isRetired || isGuest || !username || /^guest$/i.test(username)) {
+    return { loggedIn: false, username: "" };
   }
-  return DEFAULT_BASE_URL;
+  return { loggedIn: true, username };
 }
 
 /**
- * Live-checks the pasted session cookie against the site.
- * Method: GET the homepage with the cookie and look for the logged-in user
- * object ("user":{"modelName":"userModel",...,"name":"..."}).
- *   - User object present            -> logged in (name extracted too).
- *   - Full page (has videoThumbProps) but NO user object -> logged out.
- *   - Only JS shell pages (small, no video data) -> inconclusive, retry.
- * Retries shell pages up to 3 times. Every failure path returns a reason
- * instead of throwing, so the settings screen can never break because of
- * this check. (We do NOT use the /login redirect + responseURL here: in the
- * Vega sandbox axios, res.request.responseURL is undefined, so the final URL
- * cannot be read reliably. The user object in the page body is the
- * definitive marker instead.)
+ * Live-checks the pasted session cookie against /my/subscriptions.
+ * Only a genuinely logged-in session with numeric userModel id > 0 passes.
+ * Altered, expired, or partial cookies report "failed".
  */
 async function checkSession(
   axios: any,
@@ -56,6 +61,7 @@ async function checkSession(
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     Accept:
       "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    Referer: `${baseUrl}/`,
     Cookie: cookieHeader,
   };
 
@@ -63,7 +69,7 @@ async function checkSession(
   for (let attempt = 1; attempt <= 3; attempt++) {
     let html = "";
     try {
-      const res = await axios.get(`${baseUrl}/`, {
+      const res = await axios.get(`${baseUrl}/my/subscriptions`, {
         headers,
         timeout: CHECK_TIMEOUT_MS,
         maxRedirects: 5,
@@ -77,24 +83,16 @@ async function checkSession(
       };
     }
 
-    const userStart = html.indexOf('"user":{"modelName":"userModel"');
-    if (userStart >= 0) {
-      // Logged in. The account name sits a few fields after the id
-      // (id, pageURL, retired, verified, then name), so read it from a
-      // small window after the object start.
-      const window = html.slice(userStart, userStart + 800);
-      const nameMatch = window.match(/"name":"([^"]+)"/);
-      const username = nameMatch ? nameMatch[1] : "";
-      return { state: "working", username, reason: "" };
+    const userInfo = extractLoggedInUser(html);
+    if (userInfo.loggedIn) {
+      return { state: "working", username: userInfo.username, reason: "" };
     }
-    // No user object. A full listing page without it means genuinely
-    // logged out; a shell page (no video data) means "try again".
-    if (html.includes("videoThumbProps")) {
+
+    if (html.includes("window.initials") || html.includes("videoThumbProps") || html.length > 80000) {
       return {
         state: "logged-out",
         username: "",
-        reason:
-          "the session is logged out (the homepage loads but shows no account)",
+        reason: "the session cookie is invalid, altered, or expired",
       };
     }
     sawShell = true;
@@ -128,21 +126,21 @@ export const getSettingsSchema = async function ({
       statusLine =
         "Status: Not logged in — guest mode. The provider works without a cookie, but My Subscriptions will be empty. Paste a working session cookie below to log in as an account.";
     } else {
-      const baseUrl = await getBaseUrlOverride(kvStore);
+      const baseUrl = await getBaseUrl(kvStore, axios);
       const result = await checkSession(axios, baseUrl, cookieHeader);
       if (result.state === "working") {
         statusLine = result.username
-          ? `Status: ✅ Working — logged in as ${result.username}. My Subscriptions will show videos.`
-          : "Status: ✅ Working — logged in. My Subscriptions will show videos.";
+          ? `Status: Working — logged in as ${result.username}. My Subscriptions will show videos.`
+          : "Status: Working — logged in. My Subscriptions will show videos.";
       } else if (result.state === "logged-out") {
-        statusLine = `Status: ❌ Not working — ${result.reason}. Paste a fresh working cookie below.`;
+        statusLine = `Status: Failed — ${result.reason}. Paste a fresh working cookie below.`;
       } else {
-        statusLine = `Status: ⚠️ Could not check right now (${result.reason}). The cookie may still be fine — open My Subscriptions to confirm.`;
+        statusLine = `Status: Could not check right now (${result.reason}).`;
       }
     }
   } catch (e) {
     statusLine =
-      "Status: ⚠️ Could not check right now. Open My Subscriptions to confirm whether the cookie works.";
+      "Status: Could not check right now.";
   }
 
   return [

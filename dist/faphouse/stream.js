@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.1
+// @vega-version 1.0.2
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -181,11 +181,11 @@ var getStream = async function({
     let sessionCookie = "";
     if (kvStore && typeof kvStore.get === "function") {
       try {
-        sessionCookie = await kvStore.get("sessionCookie") || "";
+        sessionCookie = String(await kvStore.get("sessionCookie") || "").replace(/^cookie\s*:\s*/i, "").replace(/[\r\n\t]+/g, " ").trim();
       } catch (e) {
       }
     }
-    const cookieHeader = sessionCookie ? `siteMode=desktop; locale=en; ${sessionCookie.trim()}` : "siteMode=desktop; locale=en;";
+    const cookieHeader = sessionCookie ? `siteMode=desktop; locale=en; ${sessionCookie}` : "siteMode=desktop; locale=en;";
     const res = await axios.get(targetUrl, {
       headers: {
         "User-Agent": DEFAULT_USER_AGENT,

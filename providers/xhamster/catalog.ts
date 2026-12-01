@@ -1,3 +1,9 @@
+import config from "../categories.config.json";
+
+const RELATION_CATEGORIES = config.categories
+  .filter((c) => c.filter !== "homepage")
+  .map((c) => ({ title: c.title, filter: c.filter }));
+
 export const catalog = [
   { title: "Homepage", filter: "homepage" },
   // Account feed — only returns videos when the session cookie is valid.
@@ -5,6 +11,7 @@ export const catalog = [
   // visible login test: if it has videos, the cookie is working.
   { title: "My Subscriptions", filter: "/my/subscriptions" },
   { title: "Premium Videos", filter: "/categories/premium" },
+  ...RELATION_CATEGORIES,
   { title: "Best Videos", filter: "/best" },
   { title: "Best Today", filter: "/best/daily" },
   { title: "Best This Week", filter: "/best/weekly" },
