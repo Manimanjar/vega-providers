@@ -363,7 +363,8 @@ const getPostsImpl = async function ({
 
   // Normal mode (3D toggle OFF): blood-relation multi-query categories
   if (configCat && configCat.mode === "keep_existing") {
-    return fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, "family", p);
+    const famPosts = await fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, "family", p);
+    return dedupeAcrossPages(kvStore, "xhamsterSeen:family", famPosts, p);
   }
 
   if (configCat && configCat.mode === "multi_query") {

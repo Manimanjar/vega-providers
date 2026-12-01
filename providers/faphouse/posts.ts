@@ -2,6 +2,7 @@ import { Post, ProviderContext } from "../types";
 import { getBaseUrl, recordRedirect } from "./domain";
 import config from "../categories.config.json";
 import {
+  dedupeAcrossPages,
   getPooledCategoryPage,
   getPooledSearchPage,
   keepLongEnough,
@@ -267,7 +268,8 @@ const getPostsImpl = async function ({
 
   // Normal mode (3D toggle OFF): blood-relation multi-query categories use pooled pagination
   if (configCat && configCat.mode === "keep_existing") {
-    return fetchSearchTerm(axios, cheerio, kvStore, baseUrl, "family", p, signal);
+    const famPosts = await fetchSearchTerm(axios, cheerio, kvStore, baseUrl, "family", p, signal);
+    return dedupeAcrossPages(kvStore, "faphouse:family", famPosts, p);
   }
 
   if (configCat && configCat.mode === "multi_query") {
@@ -336,7 +338,8 @@ const getPostsImpl = async function ({
 
   const sep = path.includes("?") ? "&" : "?";
   const finalPath = p > 1 ? `${path}${sep}page=${p}` : path;
-  return fetchPath(axios, cheerio, kvStore, baseUrl, finalPath, signal);
+  const directPosts = await fetchPath(axios, cheerio, kvStore, baseUrl, finalPath, signal);
+  return dedupeAcrossPages(kvStore, `faphouse:${filter || "trending"}`, directPosts, p);
 };
 
 export const getPosts = async function (params: {

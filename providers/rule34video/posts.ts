@@ -12,6 +12,7 @@ import {
   matchesRelationWords,
   titleMatchesAnyKeyword,
   dedupePosts,
+  dedupeAcrossPages,
   keepLongEnough,
   getPooledCategoryPage,
   getPooledSearchPage,
@@ -886,7 +887,7 @@ const getPostsImpl = async function (params) {
       page > 1
         ? baseUrl + "/search/family/" + page + "/"
         : baseUrl + "/search/family/";
-    return parseVideoGrid({
+    var famPosts = await parseVideoGrid({
       url: familyUrl,
       baseUrl: baseUrl,
       axios: axios,
@@ -895,12 +896,13 @@ const getPostsImpl = async function (params) {
       signal: signal,
       kvStore: kvStore,
     });
+    return dedupeAcrossPages(kvStore, "rule34video:family", famPosts, page);
   }
 
   if (category && category.mode === "random_feed") {
     // General homepage sequential feed: page 1, 2, 3... till the last page!
     var targetUrl = page === 1 ? baseUrl + "/" : baseUrl + "/" + page + "/";
-    return parseVideoGrid({
+    var homePosts = await parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
       axios: axios,
@@ -910,6 +912,7 @@ const getPostsImpl = async function (params) {
       kvStore: kvStore,
       requireVideo: true,
     });
+    return dedupeAcrossPages(kvStore, "rule34video:homepage", homePosts, page);
   }
 
   if (category && category.mode === "multi_query") {
@@ -983,13 +986,8 @@ const getPostsImpl = async function (params) {
   // ReferenceError and getPosts rejects, so the provider showed a
   // black screen.
   var targetUrl;
-  if (filter === "/?home=1" || filter === "/") {
-    if (page === 1) {
-      var randomSeed = Math.floor(Math.random() * 8) + 1;
-      targetUrl = randomSeed > 1 ? baseUrl + "/" + randomSeed + "/?_t=" + Date.now() : baseUrl + "/?_t=" + Date.now();
-    } else {
-      targetUrl = baseUrl + "/" + page + "/";
-    }
+  if (!filter || filter === "homepage" || filter === "/?home=1" || filter === "/") {
+    targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/" + page + "/";
   } else if (filter.startsWith("/search/")) {
     var cleanSearch = filter.replace(/\/+$/, "");
     targetUrl = page > 1 ? baseUrl + cleanSearch + "/" + page + "/" : baseUrl + cleanSearch + "/";
@@ -1006,7 +1004,7 @@ const getPostsImpl = async function (params) {
     targetUrl = page > 1 ? baseUrl + filter + page + "/" : baseUrl + filter;
   }
 
-  return parseVideoGrid({
+  var fallbackPosts = await parseVideoGrid({
     url: targetUrl,
     baseUrl: baseUrl,
     axios: axios,
@@ -1015,6 +1013,7 @@ const getPostsImpl = async function (params) {
     signal: signal,
     kvStore: kvStore,
   });
+  return dedupeAcrossPages(kvStore, "rule34video:" + (filter || "homepage"), fallbackPosts, page);
 };
 
 // Parts grouping is applied here, once, to every list this provider

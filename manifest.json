@@ -2,7 +2,7 @@
   {
     "display_name": "XVideos",
     "value": "xvideos",
-    "version": "2.4.3",
+    "version": "2.4.4",
     "icon": "https://cdn-icons-png.flaticon.com/512/831/831331.png",
     "type": "global",
     "disabled": false,
@@ -11,7 +11,7 @@
   {
     "display_name": "Rule34Video",
     "value": "rule34video",
-    "version": "2.4.2",
+    "version": "2.4.3",
     "icon": "https://rule34video.com/apple-touch-icon.png",
     "type": "global",
     "disabled": false,
@@ -20,7 +20,7 @@
   {
     "display_name": "PornHub",
     "value": "pornhub",
-    "version": "2.4.4",
+    "version": "2.4.5",
     "icon": "https://www.pornhub.com/favicon.ico",
     "type": "global",
     "disabled": false,
@@ -38,7 +38,7 @@
   {
     "display_name": "FapHouse",
     "value": "faphouse",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "icon": "https://assets-nss.fhcdnmedia.online/9d3f29d8666549ad223adec08efdc848cffcf297/fap-site/default/images/favicons/favicon-96x96.png",
     "type": "global",
     "disabled": false,
@@ -47,7 +47,7 @@
   {
     "display_name": "Ddose007",
     "value": "ddose007",
-    "version": "1.0.5",
+    "version": "1.0.6",
     "icon": "https://cdn-icons-png.flaticon.com/512/831/831331.png",
     "type": "global",
     "disabled": false,
@@ -56,7 +56,7 @@
   {
     "display_name": "XHamster",
     "value": "xhamster",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "icon": "https://xhamster.com/favicon.ico",
     "type": "global",
     "disabled": false,

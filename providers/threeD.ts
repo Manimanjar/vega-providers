@@ -170,14 +170,33 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
   ) {
     return cached.posts;
   }
-  var posts = (await fetchTermPage(tp)) || [];
+  var rawPosts = (await fetchTermPage(tp)) || [];
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
-  var sizes = meta && Array.isArray(meta.sizes) ? meta.sizes : [];
-  if (!meta || !meta.ts || now - meta.ts > CAT_POOL_TTL_MS) sizes = [];
+  var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
+  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
+  var seenKeys = tp > 1 && freshMeta && Array.isArray(meta.seenKeys) ? meta.seenKeys.slice() : [];
+  var seenMap = {};
+  for (var si = 0; si < seenKeys.length; si++) {
+    seenMap[seenKeys[si]] = true;
+  }
+  var posts = [];
+  for (var pi = 0; pi < rawPosts.length; pi++) {
+    var p = rawPosts[pi];
+    if (!p || !p.link) continue;
+    var k = normalizeLink(p.link);
+    if (!k || seenMap[k]) continue;
+    seenMap[k] = true;
+    seenKeys.push(k);
+    posts.push(p);
+  }
+  if (seenKeys.length > 3000) {
+    seenKeys = seenKeys.slice(-3000);
+  }
   while (sizes.length < tp) sizes.push(0);
   sizes[tp - 1] = posts.length;
   await kvSetJson(kvStore, CAT_POOL_META_KEY + ":" + filter, {
     sizes: sizes,
+    seenKeys: seenKeys,
     ts: now,
   });
   await kvSetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp, {
@@ -897,6 +916,47 @@ export function dedupePosts(posts) {
     out.push(p);
   }
   return out;
+}
+
+export async function dedupeAcrossPages(kvStore, key, posts, page) {
+  var clean = dedupePosts(posts || []);
+  if (!kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
+    return clean;
+  }
+  var pNum = Math.max(1, page || 1);
+  var storeKey = "seenPageLinksV1:" + key;
+  var now = Date.now();
+  try {
+    if (pNum === 1) {
+      var keys1 = clean.map(function (x) { return normalizeLink(x.link); }).filter(Boolean);
+      await kvSetJson(kvStore, storeKey, { keys: keys1.slice(-2500), ts: now });
+      return clean;
+    }
+    var saved = await kvGetJson(kvStore, storeKey);
+    var prevKeys = saved && Array.isArray(saved.keys) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS
+      ? saved.keys
+      : [];
+    var seenMap = {};
+    for (var i = 0; i < prevKeys.length; i++) {
+      seenMap[prevKeys[i]] = true;
+    }
+    var fresh = [];
+    var newKeys = prevKeys.slice();
+    for (var j = 0; j < clean.length; j++) {
+      var item = clean[j];
+      var k = normalizeLink(item.link);
+      if (!k || seenMap[k]) continue;
+      seenMap[k] = true;
+      newKeys.push(k);
+      fresh.push(item);
+    }
+    if (fresh.length > 0) {
+      await kvSetJson(kvStore, storeKey, { keys: newKeys.slice(-2500), ts: now });
+    }
+    return fresh;
+  } catch (e) {
+    return clean;
+  }
 }
 
 // Drop videos under 2 minutes. Duration unknown (_dur 0 — the card had

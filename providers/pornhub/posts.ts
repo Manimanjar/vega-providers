@@ -12,6 +12,7 @@ import {
   titleMatchesAnyKeyword,
   classifyRelation,
   dedupePosts,
+  dedupeAcrossPages,
   keepLongEnough,
   getPooledCategoryPage,
   getPooledSearchPage,
@@ -589,12 +590,14 @@ const getPostsImpl = async function (params) {
 
   if (category && category.mode === "keep_existing") {
     // Family: the site's own "family" search, most relevant first.
-    return searchApi("family", page, apiOpts);
+    var famPosts = await searchApi("family", page, apiOpts);
+    return dedupeAcrossPages(kvStore, "pornhub:family", famPosts, page);
   }
 
   if (category && category.mode === "random_feed") {
     // General homepage sequential feed: page 1, 2, 3... till the last page!
-    return searchApi("", page, apiOpts);
+    var homePosts = await searchApi("", page, apiOpts);
+    return dedupeAcrossPages(kvStore, "pornhub:homepage", homePosts, page);
   }
 
   if (category && category.mode === "multi_query") {

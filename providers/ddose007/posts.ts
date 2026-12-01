@@ -1,6 +1,8 @@
 import { Post, ProviderContext } from "../types";
 import config from "../categories.config.json";
 import { getBaseUrl, recordRedirect } from "./domain";
+import { dedupeAcrossPages } from "../threeD";
+import { groupSeriesPosts } from "../series";
 
 "use strict";
 
@@ -150,7 +152,14 @@ export async function getPosts(
     recordRedirect(res, baseUrl, kvStore);
 
     const $ = cheerio.load(res.data);
-    return parseVideoBlocks($, baseUrl);
+    const posts = parseVideoBlocks($, baseUrl);
+    const deduped = await dedupeAcrossPages(
+      kvStore,
+      `ddose007:${filter || "homepage"}`,
+      posts,
+      page
+    );
+    return groupSeriesPosts(deduped || []);
   } catch (e: any) {
     return [];
   }
@@ -210,7 +219,14 @@ export async function getSearchPosts(
     recordRedirect(res, baseUrl, kvStore);
 
     const $ = cheerio.load(res.data);
-    return parseVideoBlocks($, baseUrl);
+    const posts = parseVideoBlocks($, baseUrl);
+    const deduped = await dedupeAcrossPages(
+      kvStore,
+      `ddose007:search:${searchQuery.trim().toLowerCase()}`,
+      posts,
+      page
+    );
+    return groupSeriesPosts(deduped || []);
   } catch (e: any) {
     return [];
   }

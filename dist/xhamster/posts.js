@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.4
+// @vega-version 1.0.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -588,14 +588,33 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
   if (cached && cached.tp === tp && Array.isArray(cached.posts) && cached.ts && now - cached.ts < CAT_POOL_TTL_MS) {
     return cached.posts;
   }
-  var posts = await fetchTermPage(tp) || [];
+  var rawPosts = await fetchTermPage(tp) || [];
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
-  var sizes = meta && Array.isArray(meta.sizes) ? meta.sizes : [];
-  if (!meta || !meta.ts || now - meta.ts > CAT_POOL_TTL_MS) sizes = [];
+  var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
+  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
+  var seenKeys = tp > 1 && freshMeta && Array.isArray(meta.seenKeys) ? meta.seenKeys.slice() : [];
+  var seenMap = {};
+  for (var si = 0; si < seenKeys.length; si++) {
+    seenMap[seenKeys[si]] = true;
+  }
+  var posts = [];
+  for (var pi = 0; pi < rawPosts.length; pi++) {
+    var p = rawPosts[pi];
+    if (!p || !p.link) continue;
+    var k = normalizeLink(p.link);
+    if (!k || seenMap[k]) continue;
+    seenMap[k] = true;
+    seenKeys.push(k);
+    posts.push(p);
+  }
+  if (seenKeys.length > 3e3) {
+    seenKeys = seenKeys.slice(-3e3);
+  }
   while (sizes.length < tp) sizes.push(0);
   sizes[tp - 1] = posts.length;
   await kvSetJson(kvStore, CAT_POOL_META_KEY + ":" + filter, {
     sizes,
+    seenKeys,
     ts: now
   });
   await kvSetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp, {
@@ -1520,7 +1539,8 @@ var getPostsImpl = async function({
     }
   }
   if (configCat && configCat.mode === "keep_existing") {
-    return fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, "family", p);
+    const famPosts = await fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, "family", p);
+    return dedupeAcrossPages(kvStore, "xhamsterSeen:family", famPosts, p);
   }
   if (configCat && configCat.mode === "multi_query") {
     const queries = Array.isArray(configCat.xvideosQueries) ? configCat.xvideosQueries : [];

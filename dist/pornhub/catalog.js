@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.4
+// @vega-version 2.4.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
