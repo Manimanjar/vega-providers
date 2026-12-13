@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.6
+// @vega-version 1.0.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -31,48 +31,7 @@ var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers
 var DEFAULT_BASE_URL = "https://xhamster.com";
 var BASE_CACHE_KEY = "xhamster_baseUrlCacheV1";
 var LEARNED_KEY = "xhamster_learnedDomain";
-var CANDIDATE_MIRRORS = [
-  "https://xhamster.com",
-  "https://xhamster.desi"
-];
 var memoryCache = { url: "", expiresAt: 0 };
-async function probeMirrors(axios, mirrors) {
-  if (!axios || !mirrors || mirrors.length === 0) return null;
-  return new Promise((resolve) => {
-    let resolved = false;
-    let pending = mirrors.length;
-    for (const mirror of mirrors) {
-      axios.get(mirror, {
-        timeout: 4e3,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        },
-        maxRedirects: 3
-      }).then((res) => {
-        const body = typeof res.data === "string" ? res.data : "";
-        const isRealListing = res.status >= 200 && res.status < 400 && body.includes("videoThumbProps");
-        if (!resolved && isRealListing) {
-          resolved = true;
-          let origin = mirror;
-          if (res.request && res.request.responseURL) {
-            try {
-              origin = new URL(res.request.responseURL).origin;
-            } catch (e) {
-            }
-          }
-          resolve(origin.replace(/\/+$/, ""));
-        }
-      }).catch(() => {
-      }).finally(() => {
-        pending--;
-        if (pending === 0 && !resolved) resolve(null);
-      });
-    }
-    setTimeout(() => {
-      if (!resolved) resolve(null);
-    }, 4500);
-  });
-}
 async function getBaseUrl(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
@@ -112,33 +71,19 @@ async function getBaseUrl(kvStore, axios) {
     } catch (e) {
     }
   }
+  memoryCache = { url: DEFAULT_BASE_URL, expiresAt: now + 3e5 };
   if (axios) {
-    try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3500 });
+    axios.get(URLS_ENDPOINT, { timeout: 3e3 }).then((res) => {
       if (res.data && res.data.xhamster && res.data.xhamster.url) {
         const remoteUrl = res.data.xhamster.url.replace(/\/+$/, "");
-        memoryCache = { url: remoteUrl, expiresAt: now + 18e5 };
+        memoryCache = { url: remoteUrl, expiresAt: Date.now() + 18e5 };
         if (kvStore && typeof kvStore.set === "function") {
-          try {
-            await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-          } catch (e) {
-          }
+          kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache)).catch(() => {
+          });
         }
-        return remoteUrl;
       }
-    } catch (e) {
-    }
-  }
-  const probed = await probeMirrors(axios, CANDIDATE_MIRRORS);
-  if (probed) {
-    memoryCache = { url: probed, expiresAt: now + 18e5 };
-    if (kvStore && typeof kvStore.set === "function") {
-      try {
-        await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-      } catch (e) {
-      }
-    }
-    return probed;
+    }).catch(() => {
+    });
   }
   return DEFAULT_BASE_URL;
 }

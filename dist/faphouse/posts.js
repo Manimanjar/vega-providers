@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.4
+// @vega-version 1.0.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -33,52 +33,7 @@ var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers
 var DEFAULT_BASE_URL = "https://faphouse2.com";
 var BASE_CACHE_KEY = "faphouse_baseUrlCacheV1";
 var LEARNED_KEY = "faphouse_learnedDomain";
-var CANDIDATE_MIRRORS = [
-  "https://faphouse2.com",
-  "https://faphouse.com",
-  "https://pl.faphouse.com",
-  "https://de.faphouse.com",
-  "https://fr.faphouse.com",
-  "https://it.faphouse.com",
-  "https://es.faphouse.com"
-];
 var memoryCache = { url: "", expiresAt: 0 };
-async function probeMirrors(axios, mirrors) {
-  if (!axios || !mirrors || mirrors.length === 0) return null;
-  return new Promise((resolve) => {
-    let resolved = false;
-    let pending = mirrors.length;
-    for (const mirror of mirrors) {
-      axios.get(mirror, {
-        timeout: 4e3,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-          "Cookie": "siteMode=desktop; locale=en;"
-        },
-        maxRedirects: 3
-      }).then((res) => {
-        if (!resolved && res.status >= 200 && res.status < 400) {
-          resolved = true;
-          let origin = mirror;
-          if (res.request && res.request.responseURL) {
-            try {
-              origin = new URL(res.request.responseURL).origin;
-            } catch (e) {
-            }
-          }
-          resolve(origin.replace(/\/+$/, ""));
-        }
-      }).catch(() => {
-      }).finally(() => {
-        pending--;
-        if (pending === 0 && !resolved) resolve(null);
-      });
-    }
-    setTimeout(() => {
-      if (!resolved) resolve(null);
-    }, 4500);
-  });
-}
 async function getBaseUrl(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
@@ -118,33 +73,19 @@ async function getBaseUrl(kvStore, axios) {
     } catch (e) {
     }
   }
+  memoryCache = { url: DEFAULT_BASE_URL, expiresAt: now + 3e5 };
   if (axios) {
-    try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3500 });
+    axios.get(URLS_ENDPOINT, { timeout: 3e3 }).then((res) => {
       if (res.data && res.data.faphouse && res.data.faphouse.url) {
         const remoteUrl = res.data.faphouse.url.replace(/\/+$/, "");
-        memoryCache = { url: remoteUrl, expiresAt: now + 18e5 };
+        memoryCache = { url: remoteUrl, expiresAt: Date.now() + 18e5 };
         if (kvStore && typeof kvStore.set === "function") {
-          try {
-            await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-          } catch (e) {
-          }
+          kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache)).catch(() => {
+          });
         }
-        return remoteUrl;
       }
-    } catch (e) {
-    }
-  }
-  const probed = await probeMirrors(axios, CANDIDATE_MIRRORS);
-  if (probed) {
-    memoryCache = { url: probed, expiresAt: now + 18e5 };
-    if (kvStore && typeof kvStore.set === "function") {
-      try {
-        await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-      } catch (e) {
-      }
-    }
-    return probed;
+    }).catch(() => {
+    });
   }
   return DEFAULT_BASE_URL;
 }

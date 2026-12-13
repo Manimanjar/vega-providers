@@ -1,5 +1,5 @@
 import { Info, ProviderContext } from "../types";
-import { parsePartTitle, fetchSeriesParts } from "../series";
+import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
 
 const URLS_ENDPOINT =
   "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
@@ -206,17 +206,20 @@ export const getMeta = async function ({
     // directly still plays fine, and it appears in the parts list
     // when any numbered part of its series is opened.)
     var parsed = parsePartTitle(title);
-    if (parsed && parsed.partNum != null) {
-      var seriesParts = [];
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title)) {
+      var seriesParts: any[] = [];
       try {
-        seriesParts = await fetchSeriesParts({
-          axios: axios,
-          cheerio: cheerio,
-          baseUrl: baseUrl,
-          site: "rule34video",
-          baseTitle: parsed.base,
-          commonHeaders: commonHeaders,
-        });
+        seriesParts = await Promise.race([
+          fetchSeriesParts({
+            axios: axios,
+            cheerio: cheerio,
+            baseUrl: baseUrl,
+            site: "rule34video",
+            baseTitle: parsed.base,
+            commonHeaders: commonHeaders,
+          }),
+          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
+        ]);
       } catch (e) {
         seriesParts = [];
       }

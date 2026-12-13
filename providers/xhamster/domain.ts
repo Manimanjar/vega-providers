@@ -125,36 +125,23 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
     } catch (e) {}
   }
 
-  // 5. Remote urls.json
+  // 5. Return DEFAULT_BASE_URL immediately (0ms cold start) and refresh urls.json in background
+  memoryCache = { url: DEFAULT_BASE_URL, expiresAt: now + 300000 };
   if (axios) {
-    try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3500 });
-      if (res.data && res.data.xhamster && res.data.xhamster.url) {
-        const remoteUrl = res.data.xhamster.url.replace(/\/+$/, "");
-        memoryCache = { url: remoteUrl, expiresAt: now + 1800000 };
-        if (kvStore && typeof kvStore.set === "function") {
-          try {
-            await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-          } catch (e) {}
+    axios
+      .get(URLS_ENDPOINT, { timeout: 3000 })
+      .then((res: any) => {
+        if (res.data && res.data.xhamster && res.data.xhamster.url) {
+          const remoteUrl = res.data.xhamster.url.replace(/\/+$/, "");
+          memoryCache = { url: remoteUrl, expiresAt: Date.now() + 1800000 };
+          if (kvStore && typeof kvStore.set === "function") {
+            kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache)).catch(() => {});
+          }
         }
-        return remoteUrl;
-      }
-    } catch (e) {}
+      })
+      .catch(() => {});
   }
 
-  // 6. Parallel mirror health probe
-  const probed = await probeMirrors(axios, CANDIDATE_MIRRORS);
-  if (probed) {
-    memoryCache = { url: probed, expiresAt: now + 1800000 };
-    if (kvStore && typeof kvStore.set === "function") {
-      try {
-        await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
-      } catch (e) {}
-    }
-    return probed;
-  }
-
-  // 7. Hardcoded default mirror fallback
   return DEFAULT_BASE_URL;
 }
 

@@ -316,14 +316,17 @@ export const getMeta = async function ({
     if (parsed && parsed.partNum != null && isExplicitSeriesTitle(finalTitle)) {
       var seriesParts: any[] = [];
       try {
-        seriesParts = await fetchSeriesParts({
-          axios: axios,
-          cheerio: cheerio,
-          baseUrl: "https://de.pornhub.com",
-          site: "pornhub",
-          baseTitle: parsed.base,
-          commonHeaders: commonHeaders,
-        });
+        seriesParts = await Promise.race([
+          fetchSeriesParts({
+            axios: axios,
+            cheerio: cheerio,
+            baseUrl: "https://de.pornhub.com",
+            site: "pornhub",
+            baseTitle: parsed.base,
+            commonHeaders: commonHeaders,
+          }),
+          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
+        ]);
       } catch (e) {
         seriesParts = [];
       }

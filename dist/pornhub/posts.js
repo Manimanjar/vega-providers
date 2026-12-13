@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1391,14 +1391,14 @@ async function searchApi(query, page, opts) {
   var signal = opts.signal;
   var baseUrl = opts && opts.baseUrl || DEFAULT_BASE_URL;
   var candidateBases = [
-    baseUrl,
     "https://www.pornhub.org",
+    baseUrl,
     "https://de.pornhub.com",
     "https://www.pornhub.com",
-    "https://rt.pornhub.com"
+    "https://www.pornhub.net"
   ].filter(function(b, idx, arr) {
     return b && arr.indexOf(b) === idx;
-  }).slice(0, 4);
+  }).slice(0, 5);
   var queryPart = query ? "search=" + encodeURIComponent(query) + "&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd" : "ordering=mostviewed&period=weekly&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
   var winner = await new Promise(function(resolve) {
     var resolved = false;
@@ -1461,10 +1461,10 @@ async function searchApi(query, page, opts) {
       }).catch(function(err) {
         if (resolved) return;
         var status = err && err.response && err.response.status;
-        if (!(signal && signal.aborted) && !status && attempt < 5) {
+        if (!(signal && signal.aborted) && (!status || status >= 500 || status === 429) && attempt < 6) {
           setTimeout(function() {
             attemptMirror(curBase, attempt + 1);
-          }, 80);
+          }, 60);
           return;
         }
         pending--;

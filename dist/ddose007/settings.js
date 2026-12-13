@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.6
+// @vega-version 1.0.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;

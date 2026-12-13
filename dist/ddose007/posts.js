@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.6
+// @vega-version 1.0.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -387,10 +387,6 @@ var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers
 var DEFAULT_BASE_URL = "https://ddose007.co";
 var BASE_CACHE_KEY = "ddose007_baseUrlCacheV4";
 var LEARNED_KEY = "ddose007_learnedDomainV2";
-var CANDIDATE_MIRRORS = [
-  "https://ddose007.co",
-  "https://ddose007.cc"
-];
 var memoryCache = { url: "", expiresAt: 0 };
 async function isHealthyMirror(axios, mirror) {
   try {
@@ -410,14 +406,6 @@ async function isHealthyMirror(axios, mirror) {
   } catch (e) {
   }
   return false;
-}
-async function probeMirrors(axios, mirrors) {
-  if (!axios || !mirrors || mirrors.length === 0) return null;
-  for (const mirror of mirrors) {
-    const ok = await isHealthyMirror(axios, mirror);
-    if (ok) return mirror.replace(/\/+$/, "");
-  }
-  return null;
 }
 async function getBaseUrl(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
@@ -459,53 +447,23 @@ async function getBaseUrl(kvStore, axios) {
     } catch (e) {
     }
   }
-  let githubMirrors = CANDIDATE_MIRRORS;
+  memoryCache.url = DEFAULT_BASE_URL;
+  memoryCache.expiresAt = now + 3e5;
   if (axios) {
-    try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3e3 });
-      if (res.data && res.data.ddose007) {
-        const entry = res.data.ddose007;
-        if (Array.isArray(entry.mirrors) && entry.mirrors.length > 0) {
-          githubMirrors = entry.mirrors;
-        }
-        if (entry.url && entry.url.startsWith("http")) {
-          const cleanUrl = entry.url.replace(/\/+$/, "");
-          if (await isHealthyMirror(axios, cleanUrl)) {
-            memoryCache.url = cleanUrl;
-            memoryCache.expiresAt = now + 18e5;
-            if (kvStore && typeof kvStore.set === "function") {
-              try {
-                await kvStore.set(
-                  BASE_CACHE_KEY,
-                  JSON.stringify({ url: cleanUrl, expiresAt: now + 18e5 })
-                );
-              } catch (e) {
-              }
-            }
-            return cleanUrl;
+    axios.get(URLS_ENDPOINT, { timeout: 3e3 }).then(async (res) => {
+      if (res.data && res.data.ddose007 && res.data.ddose007.url) {
+        const cleanUrl = String(res.data.ddose007.url).replace(/\/+$/, "");
+        if (cleanUrl.startsWith("http") && await isHealthyMirror(axios, cleanUrl)) {
+          memoryCache.url = cleanUrl;
+          memoryCache.expiresAt = Date.now() + 18e5;
+          if (kvStore && typeof kvStore.set === "function") {
+            kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: memoryCache.expiresAt })).catch(() => {
+            });
           }
         }
       }
-    } catch (e) {
-    }
-  }
-  if (axios) {
-    const probed = await probeMirrors(axios, githubMirrors);
-    if (probed) {
-      memoryCache.url = probed;
-      memoryCache.expiresAt = now + 18e5;
-      if (kvStore && typeof kvStore.set === "function") {
-        try {
-          await kvStore.set(LEARNED_KEY, probed);
-          await kvStore.set(
-            BASE_CACHE_KEY,
-            JSON.stringify({ url: probed, expiresAt: now + 18e5 })
-          );
-        } catch (e) {
-        }
-      }
-      return probed;
-    }
+    }).catch(() => {
+    });
   }
   return DEFAULT_BASE_URL;
 }

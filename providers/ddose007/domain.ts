@@ -104,53 +104,27 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
     } catch (e) {}
   }
 
-  // 5. Fetch urls.json from GitHub and verify health
-  let githubMirrors = CANDIDATE_MIRRORS;
+  // 5. Return DEFAULT_BASE_URL immediately (0ms cold start) and refresh urls.json in background
+  memoryCache.url = DEFAULT_BASE_URL;
+  memoryCache.expiresAt = now + 300000;
   if (axios) {
-    try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3000 });
-      if (res.data && res.data.ddose007) {
-        const entry = res.data.ddose007;
-        if (Array.isArray(entry.mirrors) && entry.mirrors.length > 0) {
-          githubMirrors = entry.mirrors;
-        }
-        if (entry.url && entry.url.startsWith("http")) {
-          const cleanUrl = entry.url.replace(/\/+$/, "");
-          if (await isHealthyMirror(axios, cleanUrl)) {
+    axios
+      .get(URLS_ENDPOINT, { timeout: 3000 })
+      .then(async (res: any) => {
+        if (res.data && res.data.ddose007 && res.data.ddose007.url) {
+          const cleanUrl = String(res.data.ddose007.url).replace(/\/+$/, "");
+          if (cleanUrl.startsWith("http") && (await isHealthyMirror(axios, cleanUrl))) {
             memoryCache.url = cleanUrl;
-            memoryCache.expiresAt = now + 1800000;
+            memoryCache.expiresAt = Date.now() + 1800000;
             if (kvStore && typeof kvStore.set === "function") {
-              try {
-                await kvStore.set(
-                  BASE_CACHE_KEY,
-                  JSON.stringify({ url: cleanUrl, expiresAt: now + 1800000 })
-                );
-              } catch (e) {}
+              kvStore
+                .set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: memoryCache.expiresAt }))
+                .catch(() => {});
             }
-            return cleanUrl;
           }
         }
-      }
-    } catch (e) {}
-  }
-
-  // 6. Mirror probe
-  if (axios) {
-    const probed = await probeMirrors(axios, githubMirrors);
-    if (probed) {
-      memoryCache.url = probed;
-      memoryCache.expiresAt = now + 1800000;
-      if (kvStore && typeof kvStore.set === "function") {
-        try {
-          await kvStore.set(LEARNED_KEY, probed);
-          await kvStore.set(
-            BASE_CACHE_KEY,
-            JSON.stringify({ url: probed, expiresAt: now + 1800000 })
-          );
-        } catch (e) {}
-      }
-      return probed;
-    }
+      })
+      .catch(() => {});
   }
 
   return DEFAULT_BASE_URL;

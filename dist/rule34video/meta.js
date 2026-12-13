@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.3
+// @vega-version 2.4.4
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -109,6 +109,11 @@ function parsePartTitle(title) {
     }
   }
   return null;
+}
+function isExplicitSeriesTitle(title) {
+  var clean = stripTrailingDuration(title);
+  if (!clean) return false;
+  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -510,17 +515,20 @@ var getMeta = async function({
     }
     const synopsis = synopsisParts.join(" ");
     var parsed = parsePartTitle(title);
-    if (parsed && parsed.partNum != null) {
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title)) {
       var seriesParts = [];
       try {
-        seriesParts = await fetchSeriesParts({
-          axios,
-          cheerio,
-          baseUrl,
-          site: "rule34video",
-          baseTitle: parsed.base,
-          commonHeaders
-        });
+        seriesParts = await Promise.race([
+          fetchSeriesParts({
+            axios,
+            cheerio,
+            baseUrl,
+            site: "rule34video",
+            baseTitle: parsed.base,
+            commonHeaders
+          }),
+          new Promise((resolve) => setTimeout(() => resolve([]), 1500))
+        ]);
       } catch (e) {
         seriesParts = [];
       }
