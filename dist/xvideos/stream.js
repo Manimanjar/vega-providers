@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.4
+// @vega-version 2.4.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -182,7 +182,6 @@ var getStream = async function({
     if (hlsMatch && hlsMatch[1]) {
       const rawHlsUrl = hlsMatch[1];
       const upgradedHlsUrl = rawHlsUrl.replace(/\/hls_low\.m3u8/i, "/hls.m3u8");
-      masterHlsUrl = upgradedHlsUrl;
       let playlist = null;
       for (const tryUrl of [upgradedHlsUrl, rawHlsUrl].filter((u, i, a) => u && a.indexOf(u) === i)) {
         try {

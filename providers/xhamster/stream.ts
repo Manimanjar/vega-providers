@@ -85,10 +85,13 @@ export const getStream = async function ({
     let sessionCookie = "";
     if (kvStore && typeof kvStore.get === "function") {
       try {
-        sessionCookie = (await kvStore.get("sessionCookie")) || "";
+        sessionCookie = String((await kvStore.get("sessionCookie")) || "")
+          .replace(/^cookie\s*:\s*/i, "")
+          .replace(/[\r\n\t]+/g, " ")
+          .trim();
       } catch (e) {}
     }
-    const cookieHeader = String(sessionCookie || "").trim();
+    const cookieHeader = sessionCookie;
 
     const defaultHeaders = {
       Referer: targetUrl,
@@ -96,15 +99,57 @@ export const getStream = async function ({
       ...(cookieHeader ? { Cookie: cookieHeader } : {}),
     };
 
-    let hlsUrl = "";
-    let mp4Url = "";
+    const parseStreamHtml = (html: string) => {
+      const $ = cheerio.load(html);
+      let foundHls = "";
+      let foundMp4 = "";
 
-    // Try each mirror's mobile page until one yields stream URLs.
-    for (const mobileUrl of mobileCandidates) {
-      if (hlsUrl && mp4Url) break;
-      for (let attempt = 1; attempt <= MAX_STREAM_ATTEMPTS; attempt++) {
-        try {
-          const res = await axios.get(mobileUrl, {
+      const preload = $("link[rel='preload'][as='fetch'][href*='.m3u8']")
+        .first()
+        .attr("href");
+      if (preload && preload.startsWith("http")) {
+        foundHls = preload.trim();
+      }
+      if (!foundHls) {
+        const m3u8Match = html.match(/https?:\/\/[^\s"'<>]*?\.m3u8/i);
+        if (m3u8Match && m3u8Match[0].includes("xhcdn.com")) {
+          foundHls = m3u8Match[0].trim();
+        }
+      }
+
+      const noscriptMatch = html.match(/<noscript>\s*<video[^>]*src="([^"]+)"/i);
+      if (noscriptMatch && noscriptMatch[1].startsWith("http")) {
+        foundMp4 = noscriptMatch[1].trim();
+      }
+      if (!foundMp4) {
+        const mp4Match = html.match(/https?:\/\/[^\s"'<>]*?\.h264\.mp4/i);
+        if (mp4Match && !mp4Match[0].includes(".m3u8")) {
+          foundMp4 = mp4Match[0].trim();
+        }
+      }
+      return { hls: foundHls, mp4: foundMp4 };
+    };
+
+    const raceMirrors = mobileCandidates.slice(0, 4);
+    const raceResult = await new Promise<{ hls: string; mp4: string } | null>((resolve) => {
+      let resolved = false;
+      let pending = raceMirrors.length;
+      if (pending === 0) {
+        resolve(null);
+        return;
+      }
+      let bestFallbackMp4 = "";
+
+      const attemptMirror = (mobileUrl: string, attempt: number) => {
+        if (resolved || signal?.aborted) {
+          pending--;
+          if (pending === 0 && !resolved) {
+            resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+          }
+          return;
+        }
+        axios
+          .get(mobileUrl, {
             headers: {
               "User-Agent": MOBILE_USER_AGENT,
               Accept:
@@ -113,71 +158,53 @@ export const getStream = async function ({
               ...(cookieHeader ? { Cookie: cookieHeader } : {}),
             },
             signal,
-            timeout: 15000,
+            timeout: 8000,
             maxRedirects: 3,
+          })
+          .then((res: any) => {
+            if (resolved) return;
+            if (res.request && res.request.responseURL) {
+              recordRedirect(kvStore, mobileUrl, res.request.responseURL).catch(() => {});
+            }
+            const parsed = parseStreamHtml(res.data || "");
+            if (parsed.hls) {
+              resolved = true;
+              resolve(parsed);
+              return;
+            }
+            if (parsed.mp4 && !bestFallbackMp4) {
+              bestFallbackMp4 = parsed.mp4;
+            }
+            if (attempt < MAX_STREAM_ATTEMPTS && !signal?.aborted) {
+              setTimeout(() => attemptMirror(mobileUrl, attempt + 1), 300);
+              return;
+            }
+            pending--;
+            if (pending === 0 && !resolved) {
+              resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+            }
+          })
+          .catch(() => {
+            if (resolved) return;
+            if (attempt < MAX_STREAM_ATTEMPTS && !signal?.aborted) {
+              setTimeout(() => attemptMirror(mobileUrl, attempt + 1), 300);
+              return;
+            }
+            pending--;
+            if (pending === 0 && !resolved) {
+              resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+            }
           });
+      };
 
-          if (res.request && res.request.responseURL) {
-            await recordRedirect(kvStore, mobileUrl, res.request.responseURL);
-          }
-
-          const html = res.data || "";
-          const $ = cheerio.load(html);
-
-          // 1. HLS master playlist (multi-quality 144p-1080p), preloaded by
-          //    the mobile page: <link rel="preload" href="...m3u8" as="fetch">
-          if (!hlsUrl) {
-            const preload = $("link[rel='preload'][as='fetch'][href*='.m3u8']")
-              .first()
-              .attr("href");
-            if (preload && preload.startsWith("http")) {
-              hlsUrl = preload.trim();
-            }
-          }
-          if (!hlsUrl) {
-            const m3u8Match = html.match(
-              /https?:\/\/[^\s"'<>]*?\.m3u8/i
-            );
-            if (m3u8Match && m3u8Match[0].includes("xhcdn.com")) {
-              hlsUrl = m3u8Match[0].trim();
-            }
-          }
-
-          // 2. Direct MP4 (480p) from the no-JS fallback video tag:
-          //    <noscript><video src="...480p.h264.mp4" ...>
-          //    NOTE: cheerio does NOT parse <noscript> content as DOM, so
-          //    read it from the raw HTML with a regex instead.
-          if (!mp4Url) {
-            const noscriptMatch = html.match(
-              /<noscript>\s*<video[^>]*src="([^"]+)"/i
-            );
-            if (noscriptMatch && noscriptMatch[1].startsWith("http")) {
-              mp4Url = noscriptMatch[1].trim();
-            }
-          }
-          if (!mp4Url) {
-            // Non-greedy: stop at the first ".h264.mp4" so a playlist URL
-            // like "...720p.h264.mp4.m3u8" is never captured as an MP4.
-            const mp4Match = html.match(
-              /https?:\/\/[^\s"'<>]*?\.h264\.mp4/i
-            );
-            if (mp4Match && !mp4Match[0].includes(".m3u8")) {
-              mp4Url = mp4Match[0].trim();
-            }
-          }
-
-          if (hlsUrl || mp4Url) break;
-        } catch (e) {
-          // Transient failure — retry below / move to next mirror.
-        }
-        if (attempt < MAX_STREAM_ATTEMPTS && !hlsUrl && !mp4Url) {
-          await new Promise((r) => setTimeout(r, 600));
-        }
+      for (const mobileUrl of raceMirrors) {
+        attemptMirror(mobileUrl, 1);
       }
-      if (hlsUrl && mp4Url) break;
-    }
+    });
 
-    // HLS first (adaptive up to 1080p), direct MP4 as the safe fallback.
+    const hlsUrl = raceResult?.hls || "";
+    const mp4Url = raceResult?.mp4 || "";
+
     if (hlsUrl) {
       streams.push({
         server: "XHamster HLS",
@@ -186,8 +213,7 @@ export const getStream = async function ({
         quality: "1080p",
         headers: defaultHeaders,
       });
-    }
-    if (mp4Url) {
+    } else if (mp4Url) {
       const qualMatch = mp4Url.match(/\/(\d+)p\.h264\.mp4/i);
       const qual = qualMatch ? `${qualMatch[1]}p` : "480p";
       streams.push({

@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.5
+// @vega-version 1.0.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -230,77 +230,110 @@ var getStream = async function({
     let sessionCookie = "";
     if (kvStore && typeof kvStore.get === "function") {
       try {
-        sessionCookie = await kvStore.get("sessionCookie") || "";
+        sessionCookie = String(await kvStore.get("sessionCookie") || "").replace(/^cookie\s*:\s*/i, "").replace(/[\r\n\t]+/g, " ").trim();
       } catch (e) {
       }
     }
-    const cookieHeader = String(sessionCookie || "").trim();
+    const cookieHeader = sessionCookie;
     const defaultHeaders = {
       Referer: targetUrl,
       "User-Agent": DEFAULT_USER_AGENT,
       ...cookieHeader ? { Cookie: cookieHeader } : {}
     };
-    let hlsUrl = "";
-    let mp4Url = "";
-    for (const mobileUrl of mobileCandidates) {
-      if (hlsUrl && mp4Url) break;
-      for (let attempt = 1; attempt <= MAX_STREAM_ATTEMPTS; attempt++) {
-        try {
-          const res = await axios.get(mobileUrl, {
-            headers: {
-              "User-Agent": MOBILE_USER_AGENT,
-              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-              Referer: targetUrl,
-              ...cookieHeader ? { Cookie: cookieHeader } : {}
-            },
-            signal,
-            timeout: 15e3,
-            maxRedirects: 3
-          });
-          if (res.request && res.request.responseURL) {
-            await recordRedirect(kvStore, mobileUrl, res.request.responseURL);
-          }
-          const html = res.data || "";
-          const $ = cheerio.load(html);
-          if (!hlsUrl) {
-            const preload = $("link[rel='preload'][as='fetch'][href*='.m3u8']").first().attr("href");
-            if (preload && preload.startsWith("http")) {
-              hlsUrl = preload.trim();
-            }
-          }
-          if (!hlsUrl) {
-            const m3u8Match = html.match(
-              /https?:\/\/[^\s"'<>]*?\.m3u8/i
-            );
-            if (m3u8Match && m3u8Match[0].includes("xhcdn.com")) {
-              hlsUrl = m3u8Match[0].trim();
-            }
-          }
-          if (!mp4Url) {
-            const noscriptMatch = html.match(
-              /<noscript>\s*<video[^>]*src="([^"]+)"/i
-            );
-            if (noscriptMatch && noscriptMatch[1].startsWith("http")) {
-              mp4Url = noscriptMatch[1].trim();
-            }
-          }
-          if (!mp4Url) {
-            const mp4Match = html.match(
-              /https?:\/\/[^\s"'<>]*?\.h264\.mp4/i
-            );
-            if (mp4Match && !mp4Match[0].includes(".m3u8")) {
-              mp4Url = mp4Match[0].trim();
-            }
-          }
-          if (hlsUrl || mp4Url) break;
-        } catch (e) {
-        }
-        if (attempt < MAX_STREAM_ATTEMPTS && !hlsUrl && !mp4Url) {
-          await new Promise((r) => setTimeout(r, 600));
+    const parseStreamHtml = (html) => {
+      const $ = cheerio.load(html);
+      let foundHls = "";
+      let foundMp4 = "";
+      const preload = $("link[rel='preload'][as='fetch'][href*='.m3u8']").first().attr("href");
+      if (preload && preload.startsWith("http")) {
+        foundHls = preload.trim();
+      }
+      if (!foundHls) {
+        const m3u8Match = html.match(/https?:\/\/[^\s"'<>]*?\.m3u8/i);
+        if (m3u8Match && m3u8Match[0].includes("xhcdn.com")) {
+          foundHls = m3u8Match[0].trim();
         }
       }
-      if (hlsUrl && mp4Url) break;
-    }
+      const noscriptMatch = html.match(/<noscript>\s*<video[^>]*src="([^"]+)"/i);
+      if (noscriptMatch && noscriptMatch[1].startsWith("http")) {
+        foundMp4 = noscriptMatch[1].trim();
+      }
+      if (!foundMp4) {
+        const mp4Match = html.match(/https?:\/\/[^\s"'<>]*?\.h264\.mp4/i);
+        if (mp4Match && !mp4Match[0].includes(".m3u8")) {
+          foundMp4 = mp4Match[0].trim();
+        }
+      }
+      return { hls: foundHls, mp4: foundMp4 };
+    };
+    const raceMirrors = mobileCandidates.slice(0, 4);
+    const raceResult = await new Promise((resolve) => {
+      let resolved = false;
+      let pending = raceMirrors.length;
+      if (pending === 0) {
+        resolve(null);
+        return;
+      }
+      let bestFallbackMp4 = "";
+      const attemptMirror = (mobileUrl, attempt) => {
+        if (resolved || signal?.aborted) {
+          pending--;
+          if (pending === 0 && !resolved) {
+            resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+          }
+          return;
+        }
+        axios.get(mobileUrl, {
+          headers: {
+            "User-Agent": MOBILE_USER_AGENT,
+            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            Referer: targetUrl,
+            ...cookieHeader ? { Cookie: cookieHeader } : {}
+          },
+          signal,
+          timeout: 8e3,
+          maxRedirects: 3
+        }).then((res) => {
+          if (resolved) return;
+          if (res.request && res.request.responseURL) {
+            recordRedirect(kvStore, mobileUrl, res.request.responseURL).catch(() => {
+            });
+          }
+          const parsed = parseStreamHtml(res.data || "");
+          if (parsed.hls) {
+            resolved = true;
+            resolve(parsed);
+            return;
+          }
+          if (parsed.mp4 && !bestFallbackMp4) {
+            bestFallbackMp4 = parsed.mp4;
+          }
+          if (attempt < MAX_STREAM_ATTEMPTS && !signal?.aborted) {
+            setTimeout(() => attemptMirror(mobileUrl, attempt + 1), 300);
+            return;
+          }
+          pending--;
+          if (pending === 0 && !resolved) {
+            resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+          }
+        }).catch(() => {
+          if (resolved) return;
+          if (attempt < MAX_STREAM_ATTEMPTS && !signal?.aborted) {
+            setTimeout(() => attemptMirror(mobileUrl, attempt + 1), 300);
+            return;
+          }
+          pending--;
+          if (pending === 0 && !resolved) {
+            resolve(bestFallbackMp4 ? { hls: "", mp4: bestFallbackMp4 } : null);
+          }
+        });
+      };
+      for (const mobileUrl of raceMirrors) {
+        attemptMirror(mobileUrl, 1);
+      }
+    });
+    const hlsUrl = raceResult?.hls || "";
+    const mp4Url = raceResult?.mp4 || "";
     if (hlsUrl) {
       streams.push({
         server: "XHamster HLS",
@@ -309,8 +342,7 @@ var getStream = async function({
         quality: "1080p",
         headers: defaultHeaders
       });
-    }
-    if (mp4Url) {
+    } else if (mp4Url) {
       const qualMatch = mp4Url.match(/\/(\d+)p\.h264\.mp4/i);
       const qual = qualMatch ? `${qualMatch[1]}p` : "480p";
       streams.push({

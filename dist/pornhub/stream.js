@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.5
+// @vega-version 2.4.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -135,12 +135,12 @@ var getStream = async function({
     pathPart = "/" + pathPart;
   }
   const candidateBases = [
-    baseUrl,
     "https://www.pornhub.org",
+    baseUrl,
     "https://de.pornhub.com",
     "https://www.pornhub.com",
-    "https://rt.pornhub.com"
-  ].filter((b, idx, arr) => b && arr.indexOf(b) === idx).slice(0, 4);
+    "https://www.pornhub.net"
+  ].filter((b, idx, arr) => b && arr.indexOf(b) === idx).slice(0, 5);
   const raceResult = await new Promise((resolve) => {
     let resolved = false;
     let pending = candidateBases.length;
@@ -193,7 +193,7 @@ var getStream = async function({
       }).catch((err) => {
         if (resolved) return;
         const status = err?.response?.status;
-        if (!signal?.aborted && !status && attempt < 4) {
+        if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 6) {
           setTimeout(() => attemptMirror(curBase, attempt + 1), 80);
           return;
         }
@@ -214,7 +214,7 @@ var getStream = async function({
   };
   const streams = [];
   const seen = /* @__PURE__ */ new Set();
-  const hlsDefs = defs.filter((d) => d && d.format === "hls" && d.videoUrl && !String(d.videoUrl).includes("hv-h.phncdn.com")).map((d) => ({
+  const hlsDefs = defs.filter((d) => d && d.format === "hls" && d.videoUrl).map((d) => ({
     quality: String(d.quality || d.height || "1080"),
     height: parseInt(d.height, 10) || parseInt(d.quality, 10) || 0,
     url: String(d.videoUrl).replace(/\\\//g, "/").replace(/&amp;/g, "&")

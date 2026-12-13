@@ -125,14 +125,14 @@ export const getStream = async function ({
   }
 
   const candidateBases = [
-    baseUrl,
     "https://www.pornhub.org",
+    baseUrl,
     "https://de.pornhub.com",
     "https://www.pornhub.com",
-    "https://rt.pornhub.com",
+    "https://www.pornhub.net",
   ]
     .filter((b, idx, arr) => b && arr.indexOf(b) === idx)
-    .slice(0, 4);
+    .slice(0, 5);
 
   const raceResult = await new Promise<{
     defs: any[];
@@ -194,7 +194,7 @@ export const getStream = async function ({
         .catch((err: any) => {
           if (resolved) return;
           const status = err?.response?.status;
-          if (!signal?.aborted && !status && attempt < 4) {
+          if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 6) {
             setTimeout(() => attemptMirror(curBase, attempt + 1), 80);
             return;
           }
@@ -222,7 +222,7 @@ export const getStream = async function ({
   const seen = new Set<string>();
 
   const hlsDefs = defs
-    .filter((d: any) => d && d.format === "hls" && d.videoUrl && !String(d.videoUrl).includes("hv-h.phncdn.com"))
+    .filter((d: any) => d && d.format === "hls" && d.videoUrl)
     .map((d: any) => ({
       quality: String(d.quality || d.height || "1080"),
       height: parseInt(d.height, 10) || parseInt(d.quality, 10) || 0,
