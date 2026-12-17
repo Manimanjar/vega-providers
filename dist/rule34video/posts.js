@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.4
+// @vega-version 2.4.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1625,9 +1625,128 @@ var getPostsImpl = async function(params) {
   });
   return dedupeAcrossPages(kvStore, "rule34video:" + (filter || "homepage"), fallbackPosts, page);
 };
+var R34_ALBUMS_KV_KEY = "r34_albums";
+var R34_ALBUMS_MAX = 60;
+var COMPILATION_WORD_RE = /(?:^|[^a-z0-9])compilations?(?:$|[^a-z0-9])/i;
+var COLLECTION_WORD_RE = /(?:^|[^a-z0-9])collections?(?:$|[^a-z0-9])/i;
+function r34AlbumKey(link) {
+  var s = String(link || "").trim();
+  var m = s.match(/\/video\/(\d+)/);
+  if (m) return "v:" + m[1];
+  return s.replace(/\/+$/, "");
+}
+async function saveR34Albums(kvStore, entries) {
+  if (!entries.length || !kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
+    return;
+  }
+  try {
+    var raw = await kvStore.get(R34_ALBUMS_KV_KEY);
+    var map = {};
+    if (raw) {
+      var parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        map = parsed;
+      }
+    }
+    var now = Date.now();
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      map[entry.key] = {
+        albumType: entry.albumType,
+        title: entry.title,
+        image: entry.image,
+        items: entry.items,
+        ts: now + i
+      };
+    }
+    var keys = Object.keys(map);
+    if (keys.length > R34_ALBUMS_MAX) {
+      keys.sort(function(a, b) {
+        return (map[a] && map[a].ts || 0) - (map[b] && map[b].ts || 0);
+      });
+      var dropCount = keys.length - R34_ALBUMS_MAX;
+      for (var d = 0; d < dropCount; d++) {
+        delete map[keys[d]];
+      }
+    }
+    await kvStore.set(R34_ALBUMS_KV_KEY, JSON.stringify(map));
+  } catch (e) {
+  }
+}
+async function groupRule34Posts(posts, kvStore) {
+  var input = Array.isArray(posts) ? posts : [];
+  if (input.length === 0) return [];
+  var compilationItems = [];
+  var collectionItems = [];
+  var itemBucket = [];
+  for (var i = 0; i < input.length; i++) {
+    var p = input[i];
+    var title = p && p.title || "";
+    if (p && p.link && COMPILATION_WORD_RE.test(title)) {
+      compilationItems.push(p);
+      itemBucket.push("compilation");
+    } else if (p && p.link && COLLECTION_WORD_RE.test(title)) {
+      collectionItems.push(p);
+      itemBucket.push("collection");
+    } else {
+      itemBucket.push(null);
+    }
+  }
+  var hasCompilationAlbum = compilationItems.length >= 2;
+  var hasCollectionAlbum = collectionItems.length >= 2;
+  if (!hasCompilationAlbum && !hasCollectionAlbum) {
+    return groupSeriesPosts(input);
+  }
+  var albumsByType = {};
+  var kvEntries = [];
+  function buildAlbum(albumType, items) {
+    var first = items[0];
+    var label = albumType === "compilation" ? "Compilation" : "Collection";
+    albumsByType[albumType] = {
+      title: first.title,
+      link: first.link,
+      image: first.image,
+      tag: first.tag,
+      _dur: first._dur || 0,
+      cornerTag: label + " \xB7 " + items.length
+    };
+    kvEntries.push({
+      key: r34AlbumKey(first.link),
+      albumType,
+      title: first.title,
+      image: first.image,
+      items: items.map(function(it) {
+        return { title: it.title, link: it.link, image: it.image };
+      })
+    });
+  }
+  if (hasCompilationAlbum) buildAlbum("compilation", compilationItems);
+  if (hasCollectionAlbum) buildAlbum("collection", collectionItems);
+  await saveR34Albums(kvStore, kvEntries);
+  var intermediate = [];
+  var emittedPlaceholder = {};
+  for (var j = 0; j < input.length; j++) {
+    var bucket = itemBucket[j];
+    if (bucket && albumsByType[bucket]) {
+      if (!emittedPlaceholder[bucket]) {
+        emittedPlaceholder[bucket] = true;
+        intermediate.push({ __r34Album: bucket });
+      }
+      continue;
+    }
+    intermediate.push(input[j]);
+  }
+  var grouped = groupSeriesPosts(intermediate);
+  return grouped.map(function(item) {
+    if (item && item.__r34Album && albumsByType[item.__r34Album]) {
+      return albumsByType[item.__r34Album];
+    }
+    return item;
+  });
+}
 var getPosts = async function(params) {
   var posts = await getPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+  return groupRule34Posts(keepLongEnough(posts || []), params?.providerContext?.kvStore);
 };
 var getSearchPostsImpl = async function(params) {
   var searchQuery = params.searchQuery;
@@ -1689,5 +1808,5 @@ var getSearchPostsImpl = async function(params) {
 };
 var getSearchPosts = async function(params) {
   var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+  return groupRule34Posts(keepLongEnough(posts || []), params?.providerContext?.kvStore);
 };

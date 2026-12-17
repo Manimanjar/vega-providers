@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.4
+// @vega-version 2.4.5
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -417,6 +417,28 @@ async function getBase(kvStore, axios) {
   }
   return DEFAULT_BASE_URL;
 }
+var R34_ALBUMS_KV_KEY = "r34_albums";
+function r34AlbumKey(link) {
+  const s = String(link || "").trim();
+  const m = s.match(/\/video\/(\d+)/);
+  if (m) return "v:" + m[1];
+  return s.replace(/\/+$/, "");
+}
+async function getStoredAlbum(kvStore, url, rawLink) {
+  if (!kvStore || typeof kvStore.get !== "function") return null;
+  try {
+    const raw = await kvStore.get(R34_ALBUMS_KV_KEY);
+    if (!raw) return null;
+    const map = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!map || typeof map !== "object") return null;
+    const entry = map[r34AlbumKey(url)] || map[r34AlbumKey(rawLink)];
+    if (entry && Array.isArray(entry.items) && entry.items.length >= 2) {
+      return entry;
+    }
+  } catch (e) {
+  }
+  return null;
+}
 var getMeta = async function({
   link,
   providerContext
@@ -424,6 +446,31 @@ var getMeta = async function({
   const { axios, cheerio, commonHeaders, kvStore } = providerContext;
   const baseUrl = await getBase(kvStore, axios);
   const url = link.startsWith("http") ? link : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+  const storedAlbum = await getStoredAlbum(kvStore, url, link);
+  if (storedAlbum) {
+    const label = storedAlbum.albumType === "compilation" ? "Compilation" : "Collection";
+    const firstImage2 = storedAlbum.image || `${baseUrl}/apple-touch-icon.png`;
+    return {
+      title: storedAlbum.title || label,
+      synopsis: `${label} album \u2014 ${storedAlbum.items.length} videos.`,
+      image: firstImage2,
+      poster: firstImage2,
+      imdbId: "",
+      type: "series",
+      tags: [],
+      rating: "8.5/10",
+      linkList: [
+        {
+          title: label,
+          directLinks: storedAlbum.items.map((item) => ({
+            title: item.title,
+            link: item.link,
+            type: "movie"
+          }))
+        }
+      ]
+    };
+  }
   try {
     const res = await axios.get(url, {
       headers: {

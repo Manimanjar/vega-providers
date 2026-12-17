@@ -53,6 +53,30 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
   return DEFAULT_BASE_URL;
 }
 
+const R34_ALBUMS_KV_KEY = "r34_albums";
+
+function r34AlbumKey(link: string): string {
+  const s = String(link || "").trim();
+  const m = s.match(/\/video\/(\d+)/);
+  if (m) return "v:" + m[1];
+  return s.replace(/\/+$/, "");
+}
+
+async function getStoredAlbum(kvStore: any, url: string, rawLink: string): Promise<any | null> {
+  if (!kvStore || typeof kvStore.get !== "function") return null;
+  try {
+    const raw = await kvStore.get(R34_ALBUMS_KV_KEY);
+    if (!raw) return null;
+    const map = typeof raw === "string" ? JSON.parse(raw) : raw;
+    if (!map || typeof map !== "object") return null;
+    const entry = map[r34AlbumKey(url)] || map[r34AlbumKey(rawLink)];
+    if (entry && Array.isArray(entry.items) && entry.items.length >= 2) {
+      return entry;
+    }
+  } catch (e) {}
+  return null;
+}
+
 export const getMeta = async function ({
   link,
   providerContext,
@@ -65,6 +89,32 @@ export const getMeta = async function ({
   const url = link.startsWith("http")
     ? link
     : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+
+  const storedAlbum = await getStoredAlbum(kvStore, url, link);
+  if (storedAlbum) {
+    const label = storedAlbum.albumType === "compilation" ? "Compilation" : "Collection";
+    const firstImage = storedAlbum.image || `${baseUrl}/apple-touch-icon.png`;
+    return {
+      title: storedAlbum.title || label,
+      synopsis: `${label} album — ${storedAlbum.items.length} videos.`,
+      image: firstImage,
+      poster: firstImage,
+      imdbId: "",
+      type: "series",
+      tags: [],
+      rating: "8.5/10",
+      linkList: [
+        {
+          title: label,
+          directLinks: storedAlbum.items.map((item: any) => ({
+            title: item.title,
+            link: item.link,
+            type: "movie",
+          })),
+        },
+      ],
+    };
+  }
 
   try {
     const res = await axios.get(url, {
