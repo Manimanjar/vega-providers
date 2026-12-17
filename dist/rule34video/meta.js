@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.5
+// @vega-version 2.4.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -448,7 +448,7 @@ var getMeta = async function({
   const url = link.startsWith("http") ? link : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
   const storedAlbum = await getStoredAlbum(kvStore, url, link);
   if (storedAlbum) {
-    const label = storedAlbum.albumType === "compilation" ? "Compilation" : "Collection";
+    const label = storedAlbum.label || (storedAlbum.albumType === "compilation" ? "Compilation" : storedAlbum.albumType === "collection" ? "Collection" : "Videos");
     const firstImage2 = storedAlbum.image || `${baseUrl}/apple-touch-icon.png`;
     return {
       title: storedAlbum.title || label,

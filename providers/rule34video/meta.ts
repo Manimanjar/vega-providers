@@ -92,7 +92,13 @@ export const getMeta = async function ({
 
   const storedAlbum = await getStoredAlbum(kvStore, url, link);
   if (storedAlbum) {
-    const label = storedAlbum.albumType === "compilation" ? "Compilation" : "Collection";
+    const label =
+      storedAlbum.label ||
+      (storedAlbum.albumType === "compilation"
+        ? "Compilation"
+        : storedAlbum.albumType === "collection"
+        ? "Collection"
+        : "Videos");
     const firstImage = storedAlbum.image || `${baseUrl}/apple-touch-icon.png`;
     return {
       title: storedAlbum.title || label,

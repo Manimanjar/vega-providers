@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.5
+// @vega-version 2.4.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1627,13 +1627,75 @@ var getPostsImpl = async function(params) {
 };
 var R34_ALBUMS_KV_KEY = "r34_albums";
 var R34_ALBUMS_MAX = 60;
-var COMPILATION_WORD_RE = /(?:^|[^a-z0-9])compilations?(?:$|[^a-z0-9])/i;
-var COLLECTION_WORD_RE = /(?:^|[^a-z0-9])collections?(?:$|[^a-z0-9])/i;
+var R34_ALBUM_RULES = [
+  { id: "compilation", label: "Compilation", sortNatural: false, re: /(?:^|[^a-z0-9])compilations?(?:$|[^a-z0-9])/i },
+  { id: "collection", label: "Collection", sortNatural: false, re: /(?:^|[^a-z0-9])collections?(?:$|[^a-z0-9])/i },
+  { id: "family_guy", label: "Family Guy", sortNatural: true, re: /(?:^|[^a-z0-9])family[\s_-]+guy(?:$|[^a-z0-9])/i },
+  { id: "family_rules", label: "Family Rules", sortNatural: true, re: /(?:^|[^a-z0-9])family[\s_-]+rules(?:$|[^a-z0-9])/i }
+];
+var GENERIC_PREFIX_WORDS = {
+  "3d": 1,
+  "sfm": 1,
+  "mmd": 1,
+  "cgi": 1,
+  "blender": 1,
+  "hentai": 1,
+  "anime": 1,
+  "animation": 1,
+  "animated": 1,
+  "hot": 1,
+  "sexy": 1,
+  "cute": 1,
+  "new": 1,
+  "best": 1,
+  "big": 1,
+  "huge": 1,
+  "real": 1,
+  "step": 1,
+  "my": 1,
+  "the": 1,
+  "a": 1,
+  "an": 1,
+  "pov": 1,
+  "futa": 1,
+  "milf": 1,
+  "teen": 1,
+  "blonde": 1,
+  "brunette": 1,
+  "asian": 1,
+  "ebony": 1,
+  "anal": 1,
+  "oral": 1,
+  "hardcore": 1,
+  "rough": 1,
+  "sweet": 1,
+  "little": 1
+};
 function r34AlbumKey(link) {
   var s = String(link || "").trim();
   var m = s.match(/\/video\/(\d+)/);
   if (m) return "v:" + m[1];
   return s.replace(/\/+$/, "");
+}
+function extractSameNameKey(title) {
+  var clean = String(title || "").replace(/\s+\d{1,2}:\d{2}\s*$/, "").replace(/\s+\d+\s*min\s*$/i, "").trim();
+  if (!clean) return null;
+  var sepMatch = clean.match(/^(.+?)\s*(?:\s[-–—|]\s|:\s)\s*(.+)$/);
+  if (sepMatch) {
+    var rawPrefix = sepMatch[1].trim();
+    var normPrefix = rawPrefix.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    var pWords = normPrefix ? normPrefix.split(" ") : [];
+    if (pWords.length >= 2 && !GENERIC_PREFIX_WORDS[pWords[0]] || pWords.length === 1 && pWords[0].length >= 4 && !GENERIC_PREFIX_WORDS[pWords[0]]) {
+      return { key: "sep:" + normPrefix, label: rawPrefix };
+    }
+  }
+  var words = clean.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
+  if (words.length >= 3 && !GENERIC_PREFIX_WORDS[words[0]] && !GENERIC_PREFIX_WORDS[words[1]]) {
+    var rawWords = clean.split(/\s+/);
+    var label = rawWords.slice(0, 2).join(" ").replace(/[-–—:]+$/, "").trim();
+    return { key: "w2:" + words[0] + " " + words[1], label };
+  }
+  return null;
 }
 async function saveR34Albums(kvStore, entries) {
   if (!entries.length || !kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
@@ -1653,6 +1715,7 @@ async function saveR34Albums(kvStore, entries) {
       var entry = entries[i];
       map[entry.key] = {
         albumType: entry.albumType,
+        label: entry.label,
         title: entry.title,
         image: entry.image,
         items: entry.items,
@@ -1673,56 +1736,65 @@ async function saveR34Albums(kvStore, entries) {
   } catch (e) {
   }
 }
+function buildAlbumCard(albumType, label, items, kvEntries) {
+  var first = items[0];
+  var badge = label && label.length <= 16 ? label + " \xB7 " + items.length : items.length + " videos";
+  kvEntries.push({
+    key: r34AlbumKey(first.link),
+    albumType,
+    label: label || "Videos",
+    title: first.title,
+    image: first.image,
+    items: items.map(function(it) {
+      return { title: it.title, link: it.link, image: it.image };
+    })
+  });
+  return {
+    title: first.title,
+    link: first.link,
+    image: first.image,
+    tag: first.tag,
+    _dur: first._dur || 0,
+    cornerTag: badge
+  };
+}
 async function groupRule34Posts(posts, kvStore) {
   var input = Array.isArray(posts) ? posts : [];
   if (input.length === 0) return [];
-  var compilationItems = [];
-  var collectionItems = [];
+  var ruleBuckets = {};
   var itemBucket = [];
   for (var i = 0; i < input.length; i++) {
     var p = input[i];
     var title = p && p.title || "";
-    if (p && p.link && COMPILATION_WORD_RE.test(title)) {
-      compilationItems.push(p);
-      itemBucket.push("compilation");
-    } else if (p && p.link && COLLECTION_WORD_RE.test(title)) {
-      collectionItems.push(p);
-      itemBucket.push("collection");
+    var matchedId = null;
+    if (p && p.link) {
+      for (var r = 0; r < R34_ALBUM_RULES.length; r++) {
+        if (R34_ALBUM_RULES[r].re.test(title)) {
+          matchedId = R34_ALBUM_RULES[r].id;
+          break;
+        }
+      }
+    }
+    if (matchedId) {
+      if (!ruleBuckets[matchedId]) ruleBuckets[matchedId] = [];
+      ruleBuckets[matchedId].push(p);
+      itemBucket.push(matchedId);
     } else {
       itemBucket.push(null);
     }
   }
-  var hasCompilationAlbum = compilationItems.length >= 2;
-  var hasCollectionAlbum = collectionItems.length >= 2;
-  if (!hasCompilationAlbum && !hasCollectionAlbum) {
-    return groupSeriesPosts(input);
-  }
   var albumsByType = {};
   var kvEntries = [];
-  function buildAlbum(albumType, items) {
-    var first = items[0];
-    var label = albumType === "compilation" ? "Compilation" : "Collection";
-    albumsByType[albumType] = {
-      title: first.title,
-      link: first.link,
-      image: first.image,
-      tag: first.tag,
-      _dur: first._dur || 0,
-      cornerTag: label + " \xB7 " + items.length
-    };
-    kvEntries.push({
-      key: r34AlbumKey(first.link),
-      albumType,
-      title: first.title,
-      image: first.image,
-      items: items.map(function(it) {
-        return { title: it.title, link: it.link, image: it.image };
-      })
-    });
+  for (var r2 = 0; r2 < R34_ALBUM_RULES.length; r2++) {
+    var rule = R34_ALBUM_RULES[r2];
+    var list = ruleBuckets[rule.id];
+    if (list && list.length >= 2) {
+      var ordered = rule.sortNatural ? list.slice().sort(function(a, b) {
+        return naturalCompare(a.title, b.title);
+      }) : list;
+      albumsByType[rule.id] = buildAlbumCard(rule.id, rule.label, ordered, kvEntries);
+    }
   }
-  if (hasCompilationAlbum) buildAlbum("compilation", compilationItems);
-  if (hasCollectionAlbum) buildAlbum("collection", collectionItems);
-  await saveR34Albums(kvStore, kvEntries);
   var intermediate = [];
   var emittedPlaceholder = {};
   for (var j = 0; j < input.length; j++) {
@@ -1736,13 +1808,55 @@ async function groupRule34Posts(posts, kvStore) {
     }
     intermediate.push(input[j]);
   }
-  var grouped = groupSeriesPosts(intermediate);
-  return grouped.map(function(item) {
-    if (item && item.__r34Album && albumsByType[item.__r34Album]) {
-      return albumsByType[item.__r34Album];
+  var afterSeries = groupSeriesPosts(intermediate);
+  var nameGroups = {};
+  var nameKeysByIdx = [];
+  for (var k = 0; k < afterSeries.length; k++) {
+    var card = afterSeries[k];
+    if (!card || card.__r34Album || /\b\d+\s+parts$/i.test(card.cornerTag || "") || !card.link) {
+      nameKeysByIdx.push(null);
+      continue;
     }
-    return item;
-  });
+    var extracted = extractSameNameKey(card.title);
+    if (extracted) {
+      if (!nameGroups[extracted.key]) {
+        nameGroups[extracted.key] = { label: extracted.label, items: [] };
+      }
+      nameGroups[extracted.key].items.push(card);
+      nameKeysByIdx.push(extracted.key);
+    } else {
+      nameKeysByIdx.push(null);
+    }
+  }
+  var nameAlbumCards = {};
+  for (var nk in nameGroups) {
+    if (nameGroups[nk].items.length >= 2) {
+      var sortedItems = nameGroups[nk].items.slice().sort(function(a, b) {
+        return naturalCompare(a.title, b.title);
+      });
+      nameAlbumCards[nk] = buildAlbumCard("series_name", nameGroups[nk].label, sortedItems, kvEntries);
+    }
+  }
+  await saveR34Albums(kvStore, kvEntries);
+  var finalOut = [];
+  var emittedName = {};
+  for (var m = 0; m < afterSeries.length; m++) {
+    var cur = afterSeries[m];
+    if (cur && cur.__r34Album && albumsByType[cur.__r34Album]) {
+      finalOut.push(albumsByType[cur.__r34Album]);
+      continue;
+    }
+    var nKey = nameKeysByIdx[m];
+    if (nKey && nameAlbumCards[nKey]) {
+      if (!emittedName[nKey]) {
+        emittedName[nKey] = true;
+        finalOut.push(nameAlbumCards[nKey]);
+      }
+      continue;
+    }
+    finalOut.push(cur);
+  }
+  return finalOut;
 }
 var getPosts = async function(params) {
   var posts = await getPostsImpl(params);
