@@ -167,12 +167,8 @@ async function fetchVideoById(
       const apiUrl = `${base}/webmasters/video_by_id?id=${encodeURIComponent(viewkey)}&thumbsize=large_hd`;
       const res = await axios.get(apiUrl, {
         headers: {
-          Accept: "application/json, text/plain, */*",
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-          "Accept-Language": "en-US,en;q=0.9",
-          Referer: `${base}/`,
-          Cookie: "platform=pc; bs=0",
+          Accept: "application/json",
+          "User-Agent": "Mozilla/5.0",
         },
         signal,
         timeout: 4500,
