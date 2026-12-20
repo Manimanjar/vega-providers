@@ -125,28 +125,43 @@ function raceMirrors(
 
 function decodeHtmlEntities(input: string): string {
   const named: Record<string, string> = {
-    amp: "&",
-    lt: "<",
-    gt: ">",
-    quot: '"',
-    apos: "'",
-    nbsp: " ",
-    ndash: "–",
-    mdash: "—",
-    hellip: "…",
-    lsquo: "‘",
-    rsquo: "’",
-    ldquo: "“",
-    rdquo: "”",
+    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+    iexcl: "\u00a1", cent: "\u00a2", pound: "\u00a3", copy: "\u00a9",
+    laquo: "\u00ab", reg: "\u00ae", deg: "\u00b0", plusmn: "\u00b1",
+    acute: "\u00b4", micro: "\u00b5", middot: "\u00b7", raquo: "\u00bb",
+    frac14: "\u00bc", frac12: "\u00bd", frac34: "\u00be", iquest: "\u00bf",
+    times: "\u00d7", divide: "\u00f7",
+    Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2", Atilde: "\u00c3", Auml: "\u00c4", Aring: "\u00c5", AElig: "\u00c6",
+    Ccedil: "\u00c7",
+    Egrave: "\u00c8", Eacute: "\u00c9", Ecirc: "\u00ca", Euml: "\u00cb",
+    Igrave: "\u00cc", Iacute: "\u00cd", Icirc: "\u00ce", Iuml: "\u00cf",
+    ETH: "\u00d0", Ntilde: "\u00d1",
+    Ograve: "\u00d2", Oacute: "\u00d3", Ocirc: "\u00d4", Otilde: "\u00d5", Ouml: "\u00d6", Oslash: "\u00d8",
+    Ugrave: "\u00d9", Uacute: "\u00da", Ucirc: "\u00db", Uuml: "\u00dc",
+    Yacute: "\u00dd", THORN: "\u00de", szlig: "\u00df",
+    agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3", auml: "\u00e4", aring: "\u00e5", aelig: "\u00e6",
+    ccedil: "\u00e7",
+    egrave: "\u00e8", eacute: "\u00e9", ecirc: "\u00ea", euml: "\u00eb",
+    igrave: "\u00ec", iacute: "\u00ed", icirc: "\u00ee", iuml: "\u00ef",
+    eth: "\u00f0", ntilde: "\u00f1",
+    ograve: "\u00f2", oacute: "\u00f3", ocirc: "\u00f4", otilde: "\u00f5", ouml: "\u00f6", oslash: "\u00f8",
+    ugrave: "\u00f9", uacute: "\u00fa", ucirc: "\u00fb", uuml: "\u00fc",
+    yacute: "\u00fd", thorn: "\u00fe", yuml: "\u00ff",
+    OElig: "\u0152", oelig: "\u0153", Scaron: "\u0160", scaron: "\u0161", Yuml: "\u0178",
+    ensp: " ", emsp: " ", thinsp: " ",
+    ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019", sbquo: "\u201a",
+    ldquo: "\u201c", rdquo: "\u201d", bdquo: "\u201e", hellip: "\u2026",
+    bull: "\u2022", prime: "\u2032", Prime: "\u2033", euro: "\u20ac", trade: "\u2122",
+    hearts: "\u2665",
   };
-  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, (full, ent) => {
     if (ent[0] === "#") {
       const code = ent[1] === "x" || ent[1] === "X"
         ? parseInt(ent.slice(2), 16)
         : parseInt(ent.slice(1), 10);
       return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
     }
-    return named[ent.toLowerCase()] ?? full;
+    return named[ent] ?? named[ent.toLowerCase()] ?? full;
   });
 }
 
