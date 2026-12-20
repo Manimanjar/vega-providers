@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.18
+// @vega-version 2.4.19
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1438,25 +1438,28 @@ async function getBase(kvStore, axios) {
   }
   memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
   memoryCache.expiresAt = now + 3e5;
-  if (axios) {
-    axios.get(URLS_ENDPOINT, { timeout: 2500 }).then(function(res) {
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = Date.now() + 36e5;
-        var entry = res.data["xvideos"];
-        if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
-          var cleanEntry = String(entry.url).replace(/\/+$/, "");
-          Promise.resolve(
-            kvStore.set(
-              BASE_CACHE_KEY,
-              JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 36e5 })
-            )
-          ).catch(function() {
-          });
+  if (axios && typeof axios.get === "function") {
+    try {
+      Promise.resolve(axios.get(URLS_ENDPOINT, { timeout: 2500 })).then(function(res) {
+        if (res && res.data && typeof res.data === "object") {
+          memoryCache.data = res.data;
+          memoryCache.expiresAt = Date.now() + 36e5;
+          var entry = res.data["xvideos"];
+          if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
+            var cleanEntry = String(entry.url).replace(/\/+$/, "");
+            Promise.resolve(
+              kvStore.set(
+                BASE_CACHE_KEY,
+                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 36e5 })
+              )
+            ).catch(function() {
+            });
+          }
         }
-      }
-    }).catch(function() {
-    });
+      }).catch(function() {
+      });
+    } catch (e) {
+    }
   }
   return DEFAULT_BASE_URL;
 }
@@ -1547,13 +1550,20 @@ async function parseVideoGrid(options) {
       var rateLimited = false;
       for (var attempt = 0; attempt < 3; attempt++) {
         try {
+          var reqHeaders = Object.assign({}, commonHeaders);
+          var headerKeys = Object.keys(reqHeaders);
+          for (var hk = 0; hk < headerKeys.length; hk++) {
+            var lk = headerKeys[hk].toLowerCase();
+            if (lk === "sec-ch-ua" || lk === "sec-ch-ua-mobile" || lk === "sec-ch-ua-platform") {
+              delete reqHeaders[headerKeys[hk]];
+            }
+          }
+          reqHeaders["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+          reqHeaders.Referer = currentBase + "/";
+          reqHeaders.Accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
           res = await axios.get(targetUrl, {
             timeout: 1e4,
-            headers: Object.assign({}, commonHeaders, {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              Referer: currentBase + "/",
-              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            }),
+            headers: reqHeaders,
             signal,
             maxRedirects: 5
           });
@@ -1622,7 +1632,12 @@ async function parseVideoGrid(options) {
       if (!rawTitle || /^(?:1080p?|720p?|480p?|4k|hd|cc|sd)(?:\s*(?:cc|hd))*$/i.test(rawTitle.trim())) {
         var parts = rawHref.split("/").filter(Boolean);
         var slug = parts[parts.length - 1] || "";
-        rawTitle = decodeURIComponent(slug.replace(/[_-]+/g, " "));
+        var spacedSlug = slug.replace(/[_-]+/g, " ");
+        try {
+          rawTitle = decodeURIComponent(spacedSlug);
+        } catch (eUri) {
+          rawTitle = spacedSlug;
+        }
       }
       rawTitle = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
       var idMatch = rawHref.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
@@ -1844,6 +1859,7 @@ var getPostsImpl = async function(params) {
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+  if (signal && signal.aborted) return [];
   if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
@@ -2013,6 +2029,7 @@ var getSearchPostsImpl = async function(params) {
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+  if (signal && signal.aborted) return [];
   if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;

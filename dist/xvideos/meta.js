@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.18
+// @vega-version 2.4.19
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -697,7 +697,20 @@ var getMeta = async function(params) {
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_, el) => {
       const $el = $(el);
-      const name = (typeof $el.clone === "function" ? $el.clone().find(".count, .user-subscribe").remove().end().text() : $el.text().replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "")).trim().replace(/\s*\d+[kM]?$/, "");
+      let rawName = "";
+      try {
+        if (typeof $el.clone === "function") {
+          const cloned = $el.clone();
+          const rm = cloned.find(".count, .user-subscribe");
+          if (rm && typeof rm.remove === "function") rm.remove();
+          rawName = String(cloned.text() || "");
+        } else {
+          rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
+        }
+      } catch (eCast) {
+        rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
+      }
+      const name = rawName.trim().replace(/\s*\d+[kM]?$/, "");
       if (name && !cast.includes(name)) {
         cast.push(name);
       }
