@@ -422,7 +422,8 @@ export async function getPooledSearchPage(opts) {
         curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
           termEmpty[activeIdx]++;
-          if (termEmpty[activeIdx] >= 2) {
+          // If page 1 is still empty after retry, there is no page 2 — retire term immediately.
+          if (reqPage === 1 || termEmpty[activeIdx] >= 2) {
             termDone[activeIdx] = true;
             emptyTermStreak++;
             if (pool.length === 0 && emptyTermStreak >= 4) break;
