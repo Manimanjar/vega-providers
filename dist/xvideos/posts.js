@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.12
+// @vega-version 2.4.13
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1626,6 +1626,35 @@ function getCategory(filter) {
     return category.filter === filter;
   });
 }
+var XV_3D_HOME_TERMS = [
+  "tag:3d",
+  "tag:3d-animation",
+  "tag:3d-hentai",
+  "tag:sfm",
+  "3d",
+  "3d animation",
+  "3d hentai",
+  "3d cartoon",
+  "sfm",
+  "animation",
+  "gameplay",
+  "walkthrough",
+  "source filmmaker",
+  "virt a mate",
+  "cartoon",
+  "hentai"
+];
+var XV_3D_CAT_QUALIFIERS = [
+  "3d",
+  "animation",
+  "sfm",
+  "gameplay",
+  "walkthrough",
+  "cartoon",
+  "hentai",
+  "source filmmaker",
+  "virt a mate"
+];
 async function get3DPostsForFilter(ctx, filter, page) {
   var baseUrl = ctx.baseUrl;
   var axios = ctx.axios;
@@ -1634,17 +1663,28 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var signal = ctx.signal;
   var kvStore = ctx.kvStore;
   if (filter === "homepage" || !filter) {
+    var homeTerms = XV_3D_HOME_TERMS.slice();
+    for (var hi = 0; hi < THREE_D_KEYWORD_STRINGS.length; hi++) {
+      var kw = THREE_D_KEYWORD_STRINGS[hi];
+      if (homeTerms.indexOf(kw) === -1) homeTerms.push(kw);
+    }
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_home",
+      query: "xvideos_3d_home_v2",
       page,
-      terms: THREE_D_KEYWORD_STRINGS,
+      terms: homeTerms,
       shouldStop: function() {
         return Boolean(signal && signal.aborted);
       },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
-        var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
+        var targetUrl;
+        if (term.indexOf("tag:") === 0) {
+          var slug = term.slice(4);
+          targetUrl = pageIndex > 0 ? baseUrl + "/tags/" + encodeURIComponent(slug) + "/" + pageIndex + "/" : baseUrl + "/tags/" + encodeURIComponent(slug) + "/";
+        } else {
+          targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
+        }
         return parseVideoGrid({
           url: targetUrl,
           baseUrl,
@@ -1663,16 +1703,22 @@ async function get3DPostsForFilter(ctx, filter, page) {
     queries = [filter.replace(/^rel_/, "")];
   }
   var catTerms = [];
-  for (var qi = 0; qi < queries.length; qi++) {
-    var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
-    if (rawQ) {
-      catTerms.push(rawQ + " 3d");
-      catTerms.push(rawQ + " animation");
+  var seenCatTerms = {};
+  for (var ki = 0; ki < XV_3D_CAT_QUALIFIERS.length; ki++) {
+    var qual = XV_3D_CAT_QUALIFIERS[ki];
+    for (var qi = 0; qi < queries.length; qi++) {
+      var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
+      if (!rawQ) continue;
+      var combined = rawQ + " " + qual;
+      if (!seenCatTerms[combined]) {
+        seenCatTerms[combined] = true;
+        catTerms.push(combined);
+      }
     }
   }
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_3d_cat_" + filter,
+    query: "xvideos_3d_cat_v2_" + filter,
     page,
     terms: catTerms,
     shouldStop: function() {
