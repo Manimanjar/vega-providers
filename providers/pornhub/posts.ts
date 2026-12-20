@@ -357,7 +357,10 @@ async function searchApi(query, page, opts) {
     }
   }
 
-  if (!winner || winner.length === 0) return [];
+  if (!winner || winner.length === 0) {
+    if (opts && typeof opts.onEmpty === "function") opts.onEmpty();
+    return [];
+  }
 
   var posts = [];
   var seen = {};
@@ -552,8 +555,8 @@ var PH_3D_CAT_SPECS = {
   },
 };
 
-function run3DSpecTerm(term, sp, apiOpts, catRe) {
-  var opts = Object.assign({}, apiOpts, { filter3D: true, filterCatRe: catRe || null });
+function run3DSpecTerm(term, sp, apiOpts, catRe, onEmpty) {
+  var opts = Object.assign({}, apiOpts, { filter3D: true, filterCatRe: catRe || null, onEmpty: onEmpty || null });
   if (term.indexOf("tag:") === 0) {
     var rest = term.slice(4);
     var colon = rest.indexOf(":");
@@ -593,16 +596,22 @@ async function get3DPostsForFilter(filter, page, apiOpts) {
     : ["tag:3d:" + filter.replace(/^rel_/, ""), "search:" + filter.replace(/^rel_/, "") + " 3d"];
   var catRe = spec ? spec.re : null;
 
+  var deadCatTerms = {};
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: "pornhub_3d_cat_v2_" + filter,
+    query: "pornhub_3d_cat_v3_" + filter,
     page: page,
     terms: catTerms,
     shouldStop: function () {
       return !!(signal && signal.aborted);
     },
+    shouldRetireTerm: function (term) {
+      return !!deadCatTerms[term];
+    },
     fetchTermPage: function (term, sp) {
-      return run3DSpecTerm(term, sp, apiOpts, catRe);
+      return run3DSpecTerm(term, sp, apiOpts, catRe, function () {
+        deadCatTerms[term] = true;
+      });
     },
   });
 }
@@ -746,6 +755,22 @@ const getSearchPostsImpl = async function (params) {
   };
 
   if (threeDOn) {
+    // Build query-word matcher so PornHub's OR-ish "<query> 3d"/"sfm"/"blender"
+    // fallback can never pollute an empty search with random unrelated 3D videos.
+    var qWords = normQuery
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim()
+      .split(/\s+/)
+      .filter(function (w) { return w.length >= 2; });
+    var queryFilterRe = null;
+    if (qWords.length > 0) {
+      var lookaheads = qWords.map(function (w) {
+        var esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return "(?=.*\\b" + esc + ")";
+      }).join("");
+      queryFilterRe = new RegExp(lookaheads, "i");
+    }
+
     var sTerms = [
       "search:" + normQuery,
       "tag:3d:" + normQuery,
@@ -753,16 +778,26 @@ const getSearchPostsImpl = async function (params) {
       "search:" + normQuery + " sfm",
       "search:" + normQuery + " blender",
     ];
+    var deadSearchTerms = {};
+    var plainSearchEmpty = false;
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "pornhub_3d_v2:" + normQuery,
+      query: "pornhub_3d_v3:" + normQuery,
       page: page,
       terms: sTerms,
       shouldStop: function () {
-        return !!(signal && signal.aborted);
+        return plainSearchEmpty || !!(signal && signal.aborted);
+      },
+      shouldRetireTerm: function (term) {
+        return !!deadSearchTerms[term];
       },
       fetchTermPage: function (term, sp) {
-        return run3DSpecTerm(term, sp, apiOpts, null);
+        return run3DSpecTerm(term, sp, apiOpts, queryFilterRe, function () {
+          deadSearchTerms[term] = true;
+          if (term === "search:" + normQuery && sp === 1) {
+            plainSearchEmpty = true;
+          }
+        });
       },
     });
   }
