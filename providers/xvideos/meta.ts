@@ -13,7 +13,7 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -30,12 +30,6 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
 
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {}
-    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached =
@@ -43,6 +37,12 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
         if (cached && cached.url && cached.expiresAt > now) {
           return String(cached.url).replace(/\/+$/, "");
         }
+      }
+    } catch (e) {}
+    try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
   }
@@ -56,7 +56,7 @@ function raceMirrors(
   axios: any,
   commonHeaders: any,
   signal?: AbortSignal,
-  maxAttemptsPerMirror = 3
+  maxAttemptsPerMirror = 2
 ): Promise<{ html: string; workingBase: string; effectiveUrl: string } | null> {
   return new Promise((resolve) => {
     let resolved = false;
@@ -67,7 +67,11 @@ function raceMirrors(
     }
 
     const attemptMirror = (curBase: string, attempt: number) => {
-      if (resolved) return;
+      if (resolved || signal?.aborted) {
+        pending--;
+        if (pending === 0 && !resolved) resolve(null);
+        return;
+      }
       const targetUrl = `${curBase}${pathPart}`;
       axios
         .get(targetUrl, {
@@ -86,9 +90,10 @@ function raceMirrors(
         .then((res: any) => {
           if (resolved) return;
           const html = typeof res.data === "string" ? res.data : "";
-          if (html.includes("html5player") || html.length > 500) {
+          if (html.includes("html5player.setVideo")) {
             resolved = true;
-            const finalUrl = res.request?.res?.responseUrl || targetUrl;
+            const finalUrl =
+              res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
             const hostMatch = finalUrl.match(/^https?:\/\/[^\/]+/);
             resolve({
               html,
@@ -103,7 +108,7 @@ function raceMirrors(
         .catch((err: any) => {
           if (resolved) return;
           const status = err?.response?.status;
-          if (!status && attempt < maxAttemptsPerMirror) {
+          if (!signal?.aborted && !status && attempt < maxAttemptsPerMirror) {
             setTimeout(() => attemptMirror(curBase, attempt + 1), 100);
             return;
           }
@@ -187,10 +192,13 @@ export const getMeta = async function ({
     const $ = cheerio.load(html);
 
     const playerTitleMatch = html.match(
-      /html5player\.setVideoTitle\s*\(\s*['"]([^'"]+)['"]\s*\)/i
+      /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
     );
+    const decodedPlayerTitle = playerTitleMatch
+      ? playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")
+      : null;
     const title =
-      (playerTitleMatch ? playerTitleMatch[1] : null) ||
+      decodedPlayerTitle ||
       $("h2.page-title, .page-title, title")
         .first()
         .text()
@@ -209,13 +217,14 @@ export const getMeta = async function ({
     const thumb169 = playerThumb169Match ? playerThumb169Match[1] : "";
     const thumbStd = playerThumbMatch ? playerThumbMatch[1] : "";
 
-    const image =
-      (thumb169 && !thumb169.endsWith(".avif") ? thumb169 : "") ||
-      (ogImage && !ogImage.endsWith(".avif") ? ogImage : "") ||
+    const rawImage =
+      (thumb169 && !/\.avif(?:$|[?#])/i.test(thumb169) ? thumb169 : "") ||
+      (ogImage && !/\.avif(?:$|[?#])/i.test(ogImage) ? ogImage : "") ||
       thumbStd ||
       thumb169 ||
       ogImage ||
       "";
+    const image = rawImage.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
 
     const tags: string[] = [];
     $('.video-tags-list a[href^="/tags/"]').each((_: any, el: any) => {
@@ -244,10 +253,12 @@ export const getMeta = async function ({
 
     const duration = $(".duration, .video-duration").first().text().trim();
     const durationSec = parseDurationSeconds(duration);
-    const quality =
-      html.includes("setVideoUrlHigh") || html.includes("1080p")
-        ? "1080p"
-        : "720p";
+    const hdMarkText = $(".video-hd-mark").first().text().trim().toLowerCase();
+    const quality = hdMarkText
+      ? hdMarkText.toUpperCase()
+      : html.includes("setVideoUrlHigh")
+      ? "HD"
+      : "SD";
 
     const ratingMatch = $(".rating-good-perc").first().text().trim().match(/(\d+)/);
     const ratingVal = ratingMatch ? (parseInt(ratingMatch[1], 10) / 10).toFixed(1) : "8.2";
@@ -276,6 +287,7 @@ export const getMeta = async function ({
             site: "xvideos",
             baseTitle: parsed.base,
             commonHeaders: commonHeaders,
+            signal: signal,
           }),
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
         ]);

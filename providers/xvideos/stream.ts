@@ -12,7 +12,7 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -29,12 +29,6 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
 
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {}
-    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached =
@@ -42,6 +36,12 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
         if (cached && cached.url && cached.expiresAt > now) {
           return String(cached.url).replace(/\/+$/, "");
         }
+      }
+    } catch (e) {}
+    try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
   }
@@ -56,7 +56,7 @@ function raceStreamMirrors(
   commonHeaders: any,
   ua: string,
   signal?: AbortSignal,
-  maxAttemptsPerMirror = 3
+  maxAttemptsPerMirror = 2
 ): Promise<{ html: string; workingBase: string } | null> {
   return new Promise((resolve) => {
     let resolved = false;
@@ -88,10 +88,13 @@ function raceStreamMirrors(
           if (resolved) return;
           if (
             typeof res.data === "string" &&
-            res.data.includes("html5player")
+            res.data.includes("html5player.setVideo")
           ) {
             resolved = true;
-            resolve({ html: res.data, workingBase: curBase });
+            const finalUrl =
+              res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
+            const hostMatch = String(finalUrl).match(/^https?:\/\/[^\/]+/);
+            resolve({ html: res.data, workingBase: hostMatch ? hostMatch[0] : curBase });
             return;
           }
           pending--;
@@ -202,6 +205,7 @@ export const getStream = async function ({
 
       let playlist: string | null = null;
       for (const tryUrl of [upgradedHlsUrl, rawHlsUrl].filter((u, i, a) => u && a.indexOf(u) === i)) {
+        if (signal?.aborted) break;
         try {
           const hlsRes = await axios.get(tryUrl, {
             headers: pageHeaders,
@@ -232,7 +236,9 @@ export const getStream = async function ({
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           if (line.startsWith("#EXT-X-STREAM-INF:")) {
-            const nextLine = lines[i + 1]?.trim();
+            let nextIdx = i + 1;
+            while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
+            const nextLine = lines[nextIdx]?.trim();
             if (nextLine && !nextLine.startsWith("#")) {
               const subUrl = nextLine.startsWith("http")
                 ? nextLine
@@ -280,20 +286,28 @@ export const getStream = async function ({
       }
     }
 
+    const cleanHighUrl = highMatch && highMatch[1] ? highMatch[1].replace(/&amp;/g, "&") : "";
+    const cleanLowUrl = lowMatch && lowMatch[1] ? lowMatch[1].replace(/&amp;/g, "&") : "";
+    const highQual =
+      (hlsVariants[0] && hlsVariants[0].quality) ||
+      (cleanHighUrl.match(/(\d{3,4})p/i) || [])[1] ||
+      "720";
+    const highLabel = `Direct MP4 (${highQual}p High)`;
+
     if (isDownload) {
-      if (highMatch && highMatch[1]) {
+      if (cleanHighUrl) {
         streams.push({
-          server: "Direct MP4 (High Speed 60Mbps)",
-          link: highMatch[1],
+          server: highLabel,
+          link: cleanHighUrl,
           type: "mp4",
-          quality: "1080",
+          quality: highQual,
           headers: streamHeaders,
         });
       }
-      if (lowMatch && lowMatch[1]) {
+      if (cleanLowUrl) {
         streams.push({
           server: "Direct MP4 (Low)",
-          link: lowMatch[1],
+          link: cleanLowUrl,
           type: "mp4",
           quality: "360",
           headers: streamHeaders,
@@ -319,20 +333,20 @@ export const getStream = async function ({
           headers: streamHeaders,
         });
       }
-      if (highMatch && highMatch[1]) {
+      if (cleanHighUrl) {
         streams.push({
-          server: "Direct MP4 (High Speed 60Mbps)",
-          link: highMatch[1],
+          server: highLabel,
+          link: cleanHighUrl,
           type: "mp4",
-          quality: "1080",
+          quality: highQual,
           headers: streamHeaders,
         });
       }
       streams.push(...hlsVariants);
-      if (lowMatch && lowMatch[1]) {
+      if (cleanLowUrl) {
         streams.push({
           server: "Direct MP4 (Low)",
-          link: lowMatch[1],
+          link: cleanLowUrl,
           type: "mp4",
           quality: "360",
           headers: streamHeaders,

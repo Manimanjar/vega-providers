@@ -2,16 +2,6 @@ import { Post, ProviderContext } from "../types";
 import config from "../categories.config.json";
 import {
   is3DOn,
-  ensure3DPool,
-  warm3DInBackground,
-  getBucketPosts,
-  intersectWithPool,
-  poolTitleSearch,
-  poolCategorySearch,
-  searchTermsFor,
-  titleMatchesAnyKeyword,
-  classifyRelation,
-  dedupePosts,
   dedupeAcrossPages,
   keepLongEnough,
   getPooledCategoryPage,
@@ -40,6 +30,44 @@ function formatDuration(totalSeconds) {
   var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
   return (h > 0 ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 }
+
+function normalizeXvideosThumb(raw) {
+  var url = String(raw || "").trim();
+  if (!url) return "";
+  if (url.indexOf("data:") === 0 || url.indexOf("lightbox-blank.gif") !== -1) return "";
+  if (url.indexOf("//") === 0) url = "https:" + url;
+  // XVideos serves literal THUMBNUM in ~23% of card data-src URLs (xv_THUMBNUM_t.jpg -> HTTP 404).
+  // Frame 0 also 404s; frame 1 returns HTTP 200 JPEG reliably on every video.
+  url = url.replace(/THUMBNUM/g, "1");
+  return url;
+}
+
+function pickBestSrcset(srcset) {
+  var raw = String(srcset || "").trim();
+  if (!raw) return "";
+  var parts = raw.split(",");
+  var bestUrl = "";
+  var bestScore = -1;
+  for (var i = 0; i < parts.length; i++) {
+    var tokens = parts[i].trim().split(/\s+/);
+    var u = tokens[0] || "";
+    if (!u) continue;
+    var desc = tokens[1] || "";
+    var score = parseFloat(desc) || (i + 1);
+    if (score >= bestScore) {
+      bestScore = score;
+      bestUrl = u;
+    }
+  }
+  return bestUrl;
+}
+
+function extractVideoIdKey(link) {
+  var s = String(link || "");
+  var m = s.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
+  if (m) return "id:" + (m[1] || m[2]).toLowerCase();
+  return s.split("#")[0].replace(/\/+$/, "").toLowerCase();
+}
 // NOTE: no module-global seen-video set. Dedup is per-page inside
 // parseVideoGrid. A global set made every refresh / category switch
 // return 0 posts once a video had been seen once (black screen).
@@ -50,7 +78,7 @@ async function getBase(kvStore, axios) {
       var custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         var cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -168,10 +196,11 @@ function interleavePosts(groups) {
     if (!post || !post.link) {
       return false;
     }
-    if (seen.has(post.link)) {
+    var key = extractVideoIdKey(post.link);
+    if (!key || seen.has(key)) {
       return false;
     }
-    seen.add(post.link);
+    seen.add(key);
     return true;
   });
 }
@@ -208,6 +237,8 @@ async function parseVideoGrid(options) {
         targetUrl = currentBase + parsedTarget.pathname + parsedTarget.search;
       } catch (e) {}
 
+      if (signal && signal.aborted) break;
+      var notFound = false;
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
           res = await axios.get(targetUrl, {
@@ -226,8 +257,13 @@ async function parseVideoGrid(options) {
           break;
         } catch (e) {
           lastErr = e;
+          if (signal && signal.aborted) break;
           var status = e && e.response && e.response.status;
           var code = e && e.code;
+          if (status === 404 || status === 410) {
+            notFound = true;
+            break;
+          }
           if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
             await new Promise(function (resolve) {
               setTimeout(resolve, status === 429 ? 1200 : 250);
@@ -237,6 +273,7 @@ async function parseVideoGrid(options) {
           break;
         }
       }
+      if (notFound || (signal && signal.aborted)) break;
       if (res && res.status === 200) break;
     }
     if (!res) throw lastErr || new Error("no response from any mirror");
@@ -264,7 +301,7 @@ async function parseVideoGrid(options) {
         $el.find("a").first().attr("href") ||
         "";
 
-      if (!rawHref) return;
+      if (!rawHref || rawHref === "#" || !/\/video(?:\.|\/)/i.test(rawHref)) return;
 
       if (!rawTitle || /^(?:1080p?|720p?|480p?|4k|hd|cc|sd)(?:\s*(?:cc|hd))*$/i.test(rawTitle.trim())) {
         var parts = rawHref.split("/").filter(Boolean);
@@ -281,11 +318,10 @@ async function parseVideoGrid(options) {
       seenVideoIds.add(videoId);
 
       var img = $el.find("img").first();
-      var rawSrcset = (img.attr("data-srcset") || "").split(",")[0].trim().split(/\s+/)[0];
       var image =
-        img.attr("data-src") ||
-        rawSrcset ||
-        img.attr("src") ||
+        normalizeXvideosThumb(img.attr("data-src")) ||
+        normalizeXvideosThumb(pickBestSrcset(img.attr("data-srcset"))) ||
+        normalizeXvideosThumb(img.attr("src")) ||
         "";
 
       var duration = $el.find(".duration, .video-duration").first().text().trim();
@@ -349,152 +385,6 @@ function getCategory(filter) {
   return config.categories.find(function (category) {
     return category.filter === filter;
   });
-}
-
-// 3D-only mode: the sweep searches each 3D keyword on XVideos
-// (/?k=<keyword>) and the shared engine buckets the results into the
-// 10 categories. See providers/threeD.ts for the full design.
-function build3DContext(opts) {
-  return {
-    kvStore: opts.kvStore,
-    fetchGrid: function (keyword) {
-      var targetUrl = opts.baseUrl + "/?k=" + encodeURIComponent(keyword) + "&p=0";
-      return parseVideoGrid({
-        url: targetUrl,
-        baseUrl: opts.baseUrl,
-        axios: opts.axios,
-        cheerio: opts.cheerio,
-        commonHeaders: opts.commonHeaders,
-        signal: opts.signal,
-        kvStore: opts.kvStore,
-      });
-    },
-    // Phase 2 of the sweep: "<term> 3d" + "<term> sfm" for MULTIPLE
-    // terms per category (user, 2026-11-18): the plain word, the
-    // step- form, then the cousin form — e.g. Sister searches
-    // "sister", "stepsister" and "cousin". One term alone misses
-    // videos the others find. XVideos keyword search is full-text
-    // AND, so these results are trustworthy directly — the site
-    // matched both the category and 3D. The grids are fetched
-    // SEQUENTIALLY with an 800ms gap: XVideos answers 429 when
-    // searches are hammered (3 x 429 in the first multi-term run),
-    // and the sweep already runs 5 categories at once.
-    fetchCategory3D: async function (filter, pool) {
-      var terms = searchTermsFor(filter, "xvideos", 3);
-      if (terms.length === 0) return [];
-      // Per-term results, then INTERLEAVED round-robin: if the
-      // terms were concatenated, the first term's videos would fill
-      // page 1 and the cousin term's videos would sit on page 2+
-      // (buried). Interleaving puts a cousin video on page 1 too.
-      var perTerm = [];
-      for (var ti = 0; ti < terms.length; ti++) {
-        var termResults = [];
-        for (var ki = 0; ki < 2; ki++) {
-          var kw = ki === 0 ? "3d" : "sfm";
-          var targetUrl =
-            opts.baseUrl + "/?k=" + encodeURIComponent(terms[ti] + " " + kw) + "&p=0";
-          try {
-            var grid = await parseVideoGrid({
-              url: targetUrl,
-              baseUrl: opts.baseUrl,
-              axios: opts.axios,
-              cheerio: opts.cheerio,
-              commonHeaders: opts.commonHeaders,
-              signal: opts.signal,
-              kvStore: opts.kvStore,
-            });
-            (grid || []).forEach(function (p) {
-              termResults.push(p);
-            });
-          } catch (e) {
-            // One failed term never fails the category.
-          }
-          if (ti < terms.length - 1 || ki === 0) {
-            await new Promise(function (resolve) {
-              setTimeout(resolve, 800);
-            });
-          }
-        }
-        perTerm.push(termResults);
-      }
-      var out = [];
-      var maxLen = 0;
-      for (var t = 0; t < perTerm.length; t++) maxLen = Math.max(maxLen, perTerm[t].length);
-      for (var i = 0; i < maxLen; i++) {
-        for (var t2 = 0; t2 < perTerm.length; t2++) {
-          if (perTerm[t2][i]) out.push(perTerm[t2][i]);
-        }
-      }
-      return out;
-    },
-    // Phase 2b of the sweep: the relation pool. Most relation videos
-    // carry an incest or family tag, so search "taboo 3d" /
-    // "taboo sfm" / "stepfamily 3d" / "family 3d" / "cousin 3d" /
-    // "cousin sfm" and classify each hit by its relation words
-    // (title only — XV cards carry no tags). XVideos search is
-    // full-text AND, so a hit here is incest, family or cousin
-    // content by the site's own index; a hit with no specific
-    // relation word in the title belongs to Incest. The cousin
-    // searches are here too (user, 2026-11-18): a "cousin sis"
-    // search can surface a "cousin brother" video, and the classify
-    // step below picks it up into Brother — nothing found is
-    // dropped just because it was found by another category's
-    // search. Returns { filter: [posts] }.
-    fetchRelationPool: async function (pool) {
-      // NOTE (2026-11-18): XVideos returns HTTP 404 for ANY search
-      // containing the word "incest" — including "incest 3d" and the
-      // /tags/incest page — while "taboo", "stepfamily", "stepmom"
-      // and "stepsister" all return 200 with the same content.
-      // So the incest legs use the site's own synonyms (taboo,
-      // stepfamily) instead of the blocked word. The classify step
-      // still matches "incest" in titles (that is matching, not
-      // searching, so the block does not apply).
-      var queries = ["taboo 3d", "taboo sfm", "stepfamily 3d", "stepfamily sfm", "family 3d", "family sfm", "cousin 3d", "cousin sfm"];
-      // Sequential with an 800ms gap (same 429 reason as Phase 2).
-      var groups = [];
-      for (var qi = 0; qi < queries.length; qi++) {
-        var targetUrl = opts.baseUrl + "/?k=" + encodeURIComponent(queries[qi]) + "&p=0";
-        try {
-          var g = await parseVideoGrid({
-            url: targetUrl,
-            baseUrl: opts.baseUrl,
-            axios: opts.axios,
-            cheerio: opts.cheerio,
-            commonHeaders: opts.commonHeaders,
-            signal: opts.signal,
-            kvStore: opts.kvStore,
-          });
-          groups.push(g || []);
-        } catch (e) {
-          groups.push([]);
-        }
-        if (qi < queries.length - 1) {
-          await new Promise(function (resolve) {
-            setTimeout(resolve, 800);
-          });
-        }
-      }
-      var out = {};
-      groups.forEach(function (g) {
-        (g || []).forEach(function (p) {
-          if (!p || !p.link) return;
-          // Widened: keep a hit whose title names 3D OR names a
-          // relation. The AND search already matched "3d" somewhere
-          // in the site's index (title/tags/description), so a
-          // title with a relation word but no 3D word is still a
-          // 3D relation video — dropping it would hide content.
-          if (!titleMatchesAnyKeyword(p.title) && classifyRelation(p.title, "").length === 0) return;
-          var filters = classifyRelation(p.title, "");
-          if (filters.length === 0) filters = ["incest"];
-          filters.forEach(function (f) {
-            if (!out[f]) out[f] = [];
-            out[f].push(p);
-          });
-        });
-      });
-      return out;
-    },
-  };
 }
 
 async function get3DPostsForFilter(ctx, filter, page) {
@@ -566,6 +456,7 @@ async function get3DPostsForFilter(ctx, filter, page) {
 }
 
 const getPostsImpl = async function (params) {
+  if (!params) return [];
   var filter = params.filter;
   var page = params.page;
   var signal = params.signal;
@@ -723,7 +614,9 @@ const getPostsImpl = async function (params) {
     targetUrl = baseUrl + filter + "&p=" + pageIndex;
   } else {
     var pageIndex = Math.max(0, page - 1);
-    targetUrl = pageIndex > 0 ? baseUrl + filter + pageIndex + "/" : baseUrl + filter;
+    var normPath = filter.startsWith("/") ? filter : "/" + filter;
+    normPath = normPath.replace(/\/+$/, "") + "/";
+    targetUrl = pageIndex > 0 ? baseUrl + normPath + pageIndex + "/" : baseUrl + normPath;
   }
 
   var fallbackPosts = await parseVideoGrid({
@@ -748,6 +641,7 @@ export const getPosts = async function (params) {
 };
 
 const getSearchPostsImpl = async function (params) {
+  if (!params) return [];
   var searchQuery = params.searchQuery;
   var page = params.page;
   var signal = params.signal;
