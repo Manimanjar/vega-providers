@@ -533,7 +533,7 @@ var XV_3D_CAT_SPECS = {
   },
   rel_daughter: {
     re: /\b(daughter|daughters|stepdaughter|step[\s_-]*daughter|granddaughter)\b/i,
-    terms: ["daughter 3d", "stepdaughter 3d", "daughter sfm", "daughter gameplay"],
+    terms: ["daughter 3d", "stepdaughter 3d", "stepdaughter sfm", "daughter sfm", "daughter gameplay"],
   },
   rel_father: {
     re: /\b(father|dad|dads|stepfather|stepdad|step[\s_-]*dad|step[\s_-]*father|daddy|dilf)\b/i,
@@ -557,7 +557,7 @@ var XV_3D_CAT_SPECS = {
   },
   rel_other: {
     re: /\b(uncle|niece|nephew|step[\s_-]*uncle|step[\s_-]*niece|step[\s_-]*nephew)\b/i,
-    terms: ["uncle 3d", "niece 3d", "nephew 3d", "uncle sfm", "niece sfm"],
+    terms: ["uncle 3d", "niece 3d", "nephew 3d", "nephew gameplay", "uncle sfm", "niece sfm"],
   },
 };
 
@@ -573,9 +573,11 @@ async function get3DPostsForFilter(ctx, filter, page) {
     var deadHubs = {};
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "xvideos_3d_home_v4",
+      query: "xvideos_3d_home_v5",
       page: page,
       terms: XV_3D_HOME_HUBS,
+      maxFetchesPerCall: 4,
+      fetchGapMs: 150,
       shouldStop: function () { return Boolean(signal && signal.aborted); },
       shouldRetireTerm: function (term) { return Boolean(deadHubs[term]); },
       fetchTermPage: function (term, sp) {
@@ -608,9 +610,11 @@ async function get3DPostsForFilter(ctx, filter, page) {
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: "xvideos_3d_cat_v4_" + filter,
+    query: "xvideos_3d_cat_v5_" + filter,
     page: page,
     terms: catTerms,
+    maxFetchesPerCall: 6,
+    fetchGapMs: 150,
     shouldStop: function () { return Boolean(signal && signal.aborted); },
     shouldRetireTerm: function (term) { return Boolean(deadCatTerms[term]); },
     fetchTermPage: function (term, sp) {
@@ -886,9 +890,11 @@ const getSearchPostsImpl = async function (params) {
     var plain3DEmpty = false;
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "xvideos_3d_v4:" + normQuery,
+      query: "xvideos_3d_v5:" + normQuery,
       page: page,
       terms: terms,
+      maxFetchesPerCall: 6,
+      fetchGapMs: 150,
       shouldStop: function () { return plain3DEmpty || Boolean(signal && signal.aborted); },
       shouldRetireTerm: function (term) { return Boolean(dead3DTerms[term]); },
       fetchTermPage: function (term, sp) {

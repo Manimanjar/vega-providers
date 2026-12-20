@@ -328,6 +328,14 @@ export async function getPooledSearchPage(opts) {
   var shouldStop = opts.shouldStop;
   var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
+  var maxFetchesPerCall =
+    typeof opts.maxFetchesPerCall === "number" && opts.maxFetchesPerCall > 0
+      ? Math.floor(opts.maxFetchesPerCall)
+      : 0;
+  var fetchGapMs =
+    typeof opts.fetchGapMs === "number" && opts.fetchGapMs > 0
+      ? Math.floor(opts.fetchGapMs)
+      : 0;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
@@ -374,7 +382,19 @@ export async function getPooledSearchPage(opts) {
     // Fetch more site pages until the pool covers the requested slice.
     // There is NO premature cut-off: pagination continues until the site genuinely
     // runs out of results (empty response repeated with retry).
-    var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
+    // When maxFetchesPerCall is set, cap HTTP calls per scroll and start each new
+    // page at nextStart so partial pages stay gapless and lossless across scrolls.
+    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
+    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
+    var isFirstServe =
+      pageStarts[page] === undefined || pageStarts[page] === null;
+    var reqStart = isFirstServe
+      ? (maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE)
+      : pageStarts[page];
+    var wantEnd = isFirstServe
+      ? (maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE))
+      : (pageEnds[page] !== undefined && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE);
+    var fetchesThisCall = 0;
     if (useTerms) {
       var nTerms = terms.length;
       if (!termPages || termPages.length !== nTerms) {
@@ -390,6 +410,7 @@ export async function getPooledSearchPage(opts) {
       var emptyTermStreak = 0;
       while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
         // Find next active term round-robin starting at curTermIdx
         var activeIdx = -1;
         for (var step = 0; step < nTerms; step++) {
@@ -400,9 +421,16 @@ export async function getPooledSearchPage(opts) {
           }
         }
         if (activeIdx === -1) break; // Every keyword reached its very last page
+        if (fetchGapMs > 0 && fetchesThisCall > 0) {
+          try {
+            await new Promise(function (r) { setTimeout(r, fetchGapMs); });
+          } catch (e) {}
+          if (typeof shouldStop === "function" && shouldStop()) break;
+        }
         var currentTerm = terms[activeIdx];
         var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        fetchesThisCall++;
         try {
           pagePosts = (await fetchTermPage(currentTerm, reqPage)) || [];
         } catch (e) {
@@ -412,7 +440,13 @@ export async function getPooledSearchPage(opts) {
           pagePosts.length === 0 &&
           typeof shouldRetireTerm === "function" &&
           shouldRetireTerm(currentTerm, reqPage);
-        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop())) {
+        if (
+          pagePosts.length === 0 &&
+          !retireNow &&
+          !(typeof shouldStop === "function" && shouldStop()) &&
+          !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)
+        ) {
+          fetchesThisCall++;
           try {
             await new Promise(function (r) {
               setTimeout(r, 400);
@@ -493,14 +527,10 @@ export async function getPooledSearchPage(opts) {
       }
     }
     // Serve the slice.
-    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
-    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
-    var isFirstServe =
-      pageStarts[page] === undefined || pageStarts[page] === null;
     var start;
     var end;
     if (isFirstServe) {
-      start = (page - 1) * PAGE;
+      start = reqStart;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -515,6 +545,8 @@ export async function getPooledSearchPage(opts) {
       if (start + slice.length > nextStart) {
         nextStart = start + slice.length;
       }
+    } else if (isFirstServe && slice.length === 0) {
+      delete pageStarts[page];
     }
     // Chunked save: posts go into 500-post chunks, meta into base key
     await writeChunkedPool(kvStore, key, pool, {
