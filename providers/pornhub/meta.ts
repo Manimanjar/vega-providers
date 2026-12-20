@@ -1,125 +1,72 @@
 import { Info, ProviderContext } from "../types";
 import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
 
-const DEFAULT_BASE_URL = "https://www.pornhub.org";
-const BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
-const HTTP_ORIGIN_RE = /^https?:\/\//i;
-const memoryCache = { data: null as any, expiresAt: 0 };
+var URLS_ENDPOINT =
+  "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
+var DEFAULT_BASE_URL = "https://de.pornhub.com";
+var BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
+var memoryCache = { data: null as any, expiresAt: 0 };
 
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
-  ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019",
-  ldquo: "\u201c", rdquo: "\u201d", hellip: "\u2026", copy: "\u00a9",
-  reg: "\u00ae", trade: "\u2122", times: "\u00d7", divide: "\u00f7",
-  larr: "\u2190", rarr: "\u2192", uarr: "\u2191", darr: "\u2193",
-  Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2", Atilde: "\u00c3",
-  Auml: "\u00c4", Ccedil: "\u00c7", Egrave: "\u00c8", Eacute: "\u00c9",
-  Ecirc: "\u00ca", Iacute: "\u00cd", Ntilde: "\u00d1", Oacute: "\u00d3",
-  Ouml: "\u00d6", Uacute: "\u00da", Uuml: "\u00dc",
-  agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3",
-  auml: "\u00e4", ccedil: "\u00e7", egrave: "\u00e8", eacute: "\u00e9",
-  ecirc: "\u00ea", iacute: "\u00ed", ntilde: "\u00f1", oacute: "\u00f3",
-  ouml: "\u00f6", uacute: "\u00fa", uuml: "\u00fc", szlig: "\u00df",
-};
-
-function decodeHtmlEntities(input: any): string {
-  let s = String(input == null ? "" : input);
-  if (s.indexOf("&") === -1) return s;
-  for (let pass = 0; pass < 2; pass++) {
-    const next = s.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
-      if (ent.charAt(0) === "#") {
-        const cp =
-          ent.charAt(1) === "x" || ent.charAt(1) === "X"
-            ? parseInt(ent.slice(2), 16)
-            : parseInt(ent.slice(1), 10);
-        if (!isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
-          try { return String.fromCodePoint(cp); } catch (e) { return full; }
-        }
-        return full;
-      }
-      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent)
-        ? NAMED_ENTITIES[ent]
-        : full;
-    });
-    if (next === s) break;
-    s = next;
-  }
-  return s;
-}
-
-async function getBase(kvStore: any): Promise<string> {
+async function getBase(kvStore: any, axios: any): Promise<string> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string") {
-        const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
-          return cleanCustom;
-        }
+      var custom = await kvStore.get("baseUrlOverride");
+      if (custom && typeof custom === "string" && custom.trim().length > 0) {
+        return custom.trim().replace(/\/+$/, "");
       }
     } catch (e) {}
-  }
-  const now = Date.now();
-  if (memoryCache.data && now < memoryCache.expiresAt) {
-    const cachedEntry = memoryCache.data["pornhub"];
-    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
-      return String(cachedEntry.url).trim().replace(/\/+$/, "");
-    }
-  }
-  if (kvStore && typeof kvStore.get === "function") {
     try {
-      const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
+      var learned = await kvStore.get("pornhub_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {}
+    try {
+      var cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
-        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
-          return String(cached.url).trim().replace(/\/+$/, "");
+        var cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && cached.expiresAt > Date.now()) {
+          return String(cached.url).replace(/\/+$/, "");
         }
       }
     } catch (e) {}
-    try {
-      const learned = await kvStore.get("pornhub_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
-        return learned.trim().replace(/\/+$/, "");
-      }
-    } catch (e) {}
+  }
+  var now = Date.now();
+  if (memoryCache.data && now < memoryCache.expiresAt) {
+    var cachedEntry = memoryCache.data["pornhub"];
+    if (cachedEntry && cachedEntry.url) {
+      return cachedEntry.url.replace(/\/+$/, "");
+    }
   }
   return DEFAULT_BASE_URL;
 }
 
-function getDistinctMirrors(baseUrl: string): string[] {
-  const list = [baseUrl, DEFAULT_BASE_URL, "https://de.pornhub.com"];
-  const out: string[] = [];
-  for (const item of list) {
-    const b = String(item || "").trim().replace(/\/+$/, "");
-    if (b && HTTP_ORIGIN_RE.test(b) && out.indexOf(b) === -1) out.push(b);
-  }
-  return out.slice(0, 2);
-}
-
 function parseViews(text: any): number {
-  const t = String(text || "").replace(/views?/i, "").trim();
-  const m = t.match(/([\d.,]+)\s*([KM])?/i);
+  var t = String(text || "").replace(/views?/i, "").trim();
+  var m = t.match(/([\d.,]+)\s*([KM])?/i);
   if (!m) return 0;
-  let n = parseFloat(m[1].replace(/,/g, "")) || 0;
+  var n = parseFloat(m[1].replace(/,/g, "")) || 0;
   if (m[2] && m[2].toUpperCase() === "K") n *= 1000;
   if (m[2] && m[2].toUpperCase() === "M") n *= 1000000;
   return Math.round(n);
 }
 
 function parseApiDuration(text: any): number {
-  const parts = String(text || "").split(":").map((p) => parseInt(p, 10) || 0);
+  var parts = String(text || "").split(":").map(function (p) {
+    return parseInt(p, 10) || 0;
+  });
   if (parts.length === 0) return 0;
-  let s = 0;
-  for (let i = 0; i < parts.length; i++) s = s * 60 + parts[i];
+  var s = 0;
+  for (var i = 0; i < parts.length; i++) s = s * 60 + parts[i];
   return s;
 }
 
 export function upgradePornhubImageUrl(url: string): string {
   if (!url || typeof url !== "string") return "";
-  let cleanUrl = decodeHtmlEntities(url).trim().replace(/\\\//g, "/");
-  if (!cleanUrl || /^data:/i.test(cleanUrl) || /^javascript:/i.test(cleanUrl)) return "";
-  if (cleanUrl.startsWith("//")) cleanUrl = "https:" + cleanUrl;
+  let cleanUrl = url.trim();
 
+  // 1. If it contains an original master poster image (e.g. /original/<uuid>.jpg or /original/<uuid>.png),
+  // strip any /plain/... resizing parameters or tokens and serve the master image directly from ei.phncdn.com.
   const origMatch = cleanUrl.match(
     /(?:https?:\/\/[^\/]+)?(\/(?:c\d+\/)?videos\/\d+\/\d+\/\d+\/original\/[^\/?#]+\.(?:jpe?g|png|webp))/i
   );
@@ -127,6 +74,7 @@ export function upgradePornhubImageUrl(url: string): string {
     return "https://ei.phncdn.com" + origMatch[1];
   }
 
+  // 2. If it's already on unblocked Fastly (pix-fl) with token or Edgecast (pix-egi, ei), preserve it!
   if (
     cleanUrl.includes("pix-egi.phncdn.com") ||
     cleanUrl.includes("ei.phncdn.com") ||
@@ -135,6 +83,7 @@ export function upgradePornhubImageUrl(url: string): string {
     return cleanUrl;
   }
 
+  // 3. Only rewrite pix-cdn77 -> pix-fl if it carries an hdnea token
   if (cleanUrl.includes("pix-cdn77.phncdn.com") && cleanUrl.includes("hdnea=")) {
     return cleanUrl.replace("pix-cdn77.phncdn.com", "pix-fl.phncdn.com");
   }
@@ -147,103 +96,78 @@ function extractViewkey(link: string): string | null {
   return m ? m[1] : null;
 }
 
-function normalizePageUrl(rawLink: string, baseUrl: string): string {
-  const s = String(rawLink || "").trim();
-  if (!s) return "";
-  if (s.startsWith("//")) return "https:" + s;
-  if (HTTP_ORIGIN_RE.test(s)) return s;
-  return `${baseUrl.replace(/\/+$/, "")}${s.startsWith("/") ? "" : "/"}${s}`;
-}
-
-function hasGoodMetaThumb(video: any): boolean {
-  if (!video) return false;
-  const list = [video.default_thumb, video.thumb];
-  if (Array.isArray(video.thumbs)) {
-    for (const t of video.thumbs) if (t && t.src) list.push(t.src);
-  }
-  for (const c of list) {
-    if (c && typeof c === "string") {
-      const up = upgradePornhubImageUrl(c);
-      if (
-        up &&
-        (up.includes("ei.phncdn.com") ||
-          up.includes("pix-egi.phncdn.com") ||
-          (up.includes("pix-fl.phncdn.com") && up.includes("hdnea=")))
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 async function fetchVideoById(
   viewkey: string,
   axios: any,
-  candidateBases: string[],
-  signal?: AbortSignal
+  candidateBases: string[]
 ): Promise<any | null> {
-  const thumbSizes = ["large_hd", "large", "medium", "large_hd"];
-  let fallbackVideo: any = null;
-  for (const base of candidateBases) {
-    for (const ts of thumbSizes) {
-      if (signal && signal.aborted) return fallbackVideo;
-      try {
-        const apiUrl = `${base}/webmasters/video_by_id?id=${encodeURIComponent(viewkey)}&thumbsize=${ts}`;
-        const res = await axios.get(apiUrl, {
+  const raceBases = candidateBases.slice(0, 4);
+  if (raceBases.length === 0) return null;
+  return new Promise((resolve) => {
+    let resolved = false;
+    let pending = raceBases.length;
+    for (const base of raceBases) {
+      const apiUrl = `${base}/webmasters/video_by_id?id=${viewkey}&thumbsize=large_hd`;
+      axios
+        .get(apiUrl, {
           headers: {
-            Accept: "application/json",
-            "User-Agent": "Mozilla/5.0",
+            Accept: "application/json, text/plain, */*",
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+            Referer: `${base}/`,
+            Cookie: "platform=pc; bs=0",
           },
-          signal,
           timeout: 4500,
+        })
+        .then((res: any) => {
+          if (!resolved && res.data && res.data.video) {
+            resolved = true;
+            resolve(res.data.video);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          pending--;
+          if (pending === 0 && !resolved) resolve(null);
         });
-        let data = res && res.data;
-        if (typeof data === "string") {
-          try { data = JSON.parse(data); } catch (e) { data = null; }
-        }
-        if (data && data.video) {
-          if (hasGoodMetaThumb(data.video)) return data.video;
-          if (!fallbackVideo) fallbackVideo = data.video;
-        }
-      } catch (e: any) {
-        if (signal && signal.aborted) return fallbackVideo;
-        const status = e && e.response && e.response.status;
-        if (status === 404 || status === 410) return null;
-        break;
-      }
     }
-    if (fallbackVideo && hasGoodMetaThumb(fallbackVideo)) return fallbackVideo;
-  }
-  return fallbackVideo;
+  });
 }
 
-export const getMeta = async function (params: {
+export const getMeta = async function ({
+  link,
+  providerContext,
+}: {
   link: string;
-  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { link, signal, providerContext } = params || ({} as any);
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
-  if (!axios || !cheerio || !link) {
-    return { title: "PornHub Video", type: "movie", linkList: [] };
-  }
-  if (signal && signal.aborted) {
-    return { title: "PornHub Video", type: "movie", linkList: [] };
-  }
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
 
-  const baseUrl = await getBase(kvStore);
+  const baseUrl = await getBase(kvStore, axios);
   const viewkey = extractViewkey(link);
-  const safeWebUrl = normalizePageUrl(link, baseUrl);
-  const candidateBases = getDistinctMirrors(baseUrl);
+  const safeWebUrl = link && link.startsWith("http")
+    ? link
+    : `https://de.pornhub.com${link && link.startsWith("/") ? "" : "/"}${link || ""}`;
+
+  // Priority order: fastest responsive unblocked mirrors first
+  const candidateBases = [
+    "https://de.pornhub.com",
+    "https://www.pornhub.org",
+    baseUrl,
+    "https://www.pornhub.com",
+    "https://rt.pornhub.com",
+    "https://www.pornhub.net",
+  ].filter((b, idx, arr) => b && arr.indexOf(b) === idx);
 
   try {
+    // 1. High-speed JSON API fetch (completes in ~150-250ms)
     let apiVideo: any = null;
     if (viewkey) {
-      apiVideo = await fetchVideoById(viewkey, axios, candidateBases, signal);
+      apiVideo = await fetchVideoById(viewkey, axios, candidateBases);
     }
 
-    let title = apiVideo ? decodeHtmlEntities(apiVideo.title || "").trim() : "";
+    let title = apiVideo ? String(apiVideo.title || "").trim() : "";
     let image = "";
 
     if (apiVideo) {
@@ -254,6 +178,7 @@ export const getMeta = async function (params: {
         }
       }
 
+      // Priority 1: master poster on ei.phncdn.com
       for (const c of metaCandidates) {
         if (c && typeof c === "string" && c.includes("/original/")) {
           const up = upgradePornhubImageUrl(c);
@@ -264,15 +189,16 @@ export const getMeta = async function (params: {
         }
       }
 
+      // Priority 2: valid Fastly pix-fl or Edgecast ei/pix-egi
       if (!image) {
         for (const c of metaCandidates) {
           if (c && typeof c === "string") {
             const up = upgradePornhubImageUrl(c);
             if (
               up &&
-              (up.includes("ei.phncdn.com") ||
+              (up.includes("pix-fl.phncdn.com") ||
                 up.includes("pix-egi.phncdn.com") ||
-                (up.includes("pix-fl.phncdn.com") && up.includes("hdnea=")))
+                up.includes("ei.phncdn.com"))
             ) {
               image = up;
               break;
@@ -288,13 +214,11 @@ export const getMeta = async function (params: {
 
     let tags: string[] = [];
     if (apiVideo && Array.isArray(apiVideo.tags)) {
-      tags = apiVideo.tags
-        .map((t: any) => decodeHtmlEntities(t.tag_name || t).trim())
-        .filter(Boolean);
+      tags = apiVideo.tags.map((t: any) => t.tag_name || t).filter(Boolean);
     }
     if (apiVideo && Array.isArray(apiVideo.categories)) {
       apiVideo.categories.forEach((c: any) => {
-        const catName = decodeHtmlEntities(c.category || c).trim();
+        const catName = c.category || c;
         if (catName && !tags.includes(catName)) tags.push(catName);
       });
     }
@@ -302,7 +226,7 @@ export const getMeta = async function (params: {
     const cast: string[] = [];
     if (apiVideo && Array.isArray(apiVideo.pornstars)) {
       apiVideo.pornstars.forEach((p: any) => {
-        const name = decodeHtmlEntities(p.pornstar_name || p).trim();
+        const name = p.pornstar_name || p;
         if (name && !cast.includes(name)) cast.push(name);
       });
     }
@@ -311,23 +235,17 @@ export const getMeta = async function (params: {
     let rawRating = apiVideo ? parseFloat(apiVideo.rating) || 0 : 0;
     let durationSec = apiVideo ? parseApiDuration(apiVideo.duration) : 600;
 
-    if (!apiVideo && !(signal && signal.aborted)) {
-      let pathPart = viewkey ? `/view_video.php?viewkey=${viewkey}` : safeWebUrl;
-      if (!viewkey && HTTP_ORIGIN_RE.test(safeWebUrl)) {
-        try {
-          const u = new URL(safeWebUrl);
-          pathPart = u.pathname + u.search;
-        } catch (e) {}
-      }
+    // 2. Only attempt HTML scrape fallback if apiVideo was null
+    if (!apiVideo) {
+      const pathPart = viewkey
+        ? `/view_video.php?viewkey=${viewkey}`
+        : (link.startsWith("http") ? new URL(link).pathname + new URL(link).search : link);
 
-      let notFound = false;
       for (const curBase of candidateBases) {
-        if (signal && signal.aborted) break;
         const targetUrl = `${curBase}${pathPart.startsWith("/") ? "" : "/"}${pathPart}`;
         try {
           const res = await axios.get(targetUrl, {
             headers: {
-              ...(commonHeaders || {}),
               "User-Agent":
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
               Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -335,25 +253,26 @@ export const getMeta = async function (params: {
               Referer: `${curBase}/`,
               Cookie: "platform=pc; bs=0",
             },
-            signal,
-            timeout: 4500,
+            timeout: 3000,
             maxRedirects: 3,
           });
 
-          const html = res && typeof res.data === "string" ? res.data : "";
-          if (html.length > 500) {
+          const html = res.data || "";
+          if (typeof html === "string" && html.length > 500) {
             const $ = cheerio.load(html);
             const htmlTitle =
-              decodeHtmlEntities($("h1").first().text()).trim() ||
-              decodeHtmlEntities($("title").first().text().replace(/- Pornhub\.com/i, "")).trim();
-            if (htmlTitle && htmlTitle !== "Video" && htmlTitle !== "Page Not Found") {
+              $("h1").first().text().trim() ||
+              $("title").first().text().replace(/- Pornhub\.com/i, "").trim();
+            if (htmlTitle && htmlTitle !== "Video") {
               title = htmlTitle;
             }
 
             const ogImg =
               $('meta[property="og:image"]').attr("content") ||
               $('meta[name="twitter:image"]').attr("content");
-            if (ogImg) image = upgradePornhubImageUrl(ogImg);
+            if (ogImg) {
+              image = upgradePornhubImageUrl(ogImg);
+            }
 
             const pageViews = parseViews($(".views").first().text());
             if (pageViews > 0) views = pageViews;
@@ -364,38 +283,18 @@ export const getMeta = async function (params: {
               if (d > 0) durationSec = d;
             }
 
-            $('a[href*="/video/tag/"], a[href*="/categories/"]').each((_: any, el: any) => {
-              const t = decodeHtmlEntities($(el).text()).trim();
+            $('a[href*="/video/tag/"], a[href*="/categories/"]').each(function (_: any, el: any) {
+              const t = $(el).text().trim();
               if (t && !tags.includes(t) && tags.length < 30) tags.push(t);
             });
 
             break;
           }
-        } catch (e: any) {
-          const st = e && e.response && e.response.status;
-          if (st === 404 || st === 410) {
-            notFound = true;
-            break;
-          }
-        }
-      }
-
-      if (notFound && !title) {
-        return {
-          title: "Not Found",
-          synopsis: "Video not found on PornHub.",
-          image: "",
-          poster: "",
-          imdbId: "",
-          type: "movie",
-          tags: [],
-          cast: [],
-          rating: "0/10",
-          linkList: [],
-        };
+        } catch (e) {}
       }
     }
 
+    // Default fallbacks to guarantee 0 crashes
     const finalTitle = title || (viewkey ? `PornHub Video ${viewkey}` : "PornHub Video");
     const finalImage = image || "https://ci.phncdn.com/www-static/images/pornhub_logo_straight.svg";
     const durationMin = Math.floor((durationSec || 600) / 60);
@@ -406,23 +305,25 @@ export const getMeta = async function (params: {
     if (cast.length > 0) synopsis += ` Starring ${cast.join(", ")}.`;
     if (tags.length > 0) synopsis += ` Tags: ${tags.slice(0, 8).join(", ")}.`;
 
+    // Always format rating as a valid string "X.Y/10" to ensure ContentOverview.replace never fails
     const ratingStr = rawRating > 0
       ? (rawRating > 10 ? (rawRating / 10).toFixed(1) : rawRating.toFixed(1)) + "/10"
       : "7.2/10";
 
-    const parsed = parsePartTitle(finalTitle);
-    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(finalTitle) && !(signal && signal.aborted)) {
-      let seriesParts: any[] = [];
+    // 3. Series / Parts Expansion:
+    // Only query if it is an explicit numbered part of a series
+    var parsed = parsePartTitle(finalTitle);
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(finalTitle)) {
+      var seriesParts: any[] = [];
       try {
         seriesParts = await Promise.race([
           fetchSeriesParts({
-            axios,
-            cheerio,
-            baseUrl,
+            axios: axios,
+            cheerio: cheerio,
+            baseUrl: "https://de.pornhub.com",
             site: "pornhub",
             baseTitle: parsed.base,
-            commonHeaders,
-            signal,
+            commonHeaders: commonHeaders,
           }),
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
         ]);
@@ -431,46 +332,49 @@ export const getMeta = async function (params: {
       }
 
       if (seriesParts.length >= 2) {
-        const firstImage = (seriesParts[0] && seriesParts[0].image) || finalImage;
-        const cleanFirstImage = upgradePornhubImageUrl(firstImage);
+        var firstImage = (seriesParts[0] && seriesParts[0].image) || finalImage;
+        var cleanFirstImage = upgradePornhubImageUrl(firstImage);
         return {
-          title: decodeHtmlEntities(parsed.base || finalTitle),
+          title: parsed.base || finalTitle,
           synopsis: `${parsed.base} — ${seriesParts.length} parts. ${cast.length > 0 ? "Starring " + cast.join(", ") + "." : ""}`,
           image: cleanFirstImage,
           poster: cleanFirstImage,
           imdbId: "",
           type: "series",
-          tags,
-          cast,
+          tags: tags,
+          cast: cast,
           rating: ratingStr,
-          views,
+          views: views,
           duration: durationSec,
           webUrl: safeWebUrl,
           linkList: [
             {
               title: "Parts",
-              directLinks: seriesParts.map((p) => ({
-                title: decodeHtmlEntities(p.title || "Part"),
-                link: normalizePageUrl(p.link || "", baseUrl),
-                type: "movie",
-              })),
+              directLinks: seriesParts.map(function (p) {
+                return {
+                  title: p.title || "Part",
+                  link: p.link && p.link.startsWith("http") ? p.link : `https://de.pornhub.com${p.link?.startsWith("/") ? "" : "/"}${p.link || ""}`,
+                  type: "movie",
+                };
+              }),
             },
           ],
         };
       }
     }
 
+    // 4. Return standard movie metadata
     return {
       title: finalTitle,
-      synopsis,
+      synopsis: synopsis,
       image: finalImage,
       poster: finalImage,
       imdbId: "",
       type: "movie",
-      tags,
-      cast,
+      tags: tags,
+      cast: cast,
       rating: ratingStr,
-      views,
+      views: views,
       duration: durationSec,
       webUrl: safeWebUrl,
       linkList: [
@@ -487,6 +391,7 @@ export const getMeta = async function (params: {
       ],
     };
   } catch (err: any) {
+    // Ultimate fail-safe: NEVER crash Vega App
     const fallbackTitle = viewkey ? `PornHub Video ${viewkey}` : "PornHub Video";
     return {
       title: fallbackTitle,

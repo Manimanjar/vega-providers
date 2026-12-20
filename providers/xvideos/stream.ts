@@ -12,7 +12,7 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -29,6 +29,12 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
 
   if (kvStore && typeof kvStore.get === "function") {
     try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {}
+    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached =
@@ -36,12 +42,6 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
         if (cached && cached.url && cached.expiresAt > now) {
           return String(cached.url).replace(/\/+$/, "");
         }
-      }
-    } catch (e) {}
-    try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
   }
@@ -56,7 +56,7 @@ function raceStreamMirrors(
   commonHeaders: any,
   ua: string,
   signal?: AbortSignal,
-  maxAttemptsPerMirror = 2
+  maxAttemptsPerMirror = 3
 ): Promise<{ html: string; workingBase: string } | null> {
   return new Promise((resolve) => {
     let resolved = false;
@@ -88,13 +88,10 @@ function raceStreamMirrors(
           if (resolved) return;
           if (
             typeof res.data === "string" &&
-            res.data.includes("html5player.setVideo")
+            res.data.includes("html5player")
           ) {
             resolved = true;
-            const finalUrl =
-              res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
-            const hostMatch = String(finalUrl).match(/^https?:\/\/[^\/]+/);
-            resolve({ html: res.data, workingBase: hostMatch ? hostMatch[0] : curBase });
+            resolve({ html: res.data, workingBase: curBase });
             return;
           }
           pending--;
@@ -118,16 +115,20 @@ function raceStreamMirrors(
   });
 }
 
-export const getStream = async function (params: {
+export const getStream = async function ({
+  link,
+  type,
+  signal,
+  providerContext,
+  isDownload,
+}: {
   link: string;
   type: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const { link, signal, providerContext, isDownload } = params || ({} as any);
-  const { axios, commonHeaders, kvStore } = providerContext || ({} as any);
-  if (!axios || !link) return [];
+  const { axios, commonHeaders, kvStore } = providerContext;
   const baseUrl = await getBase(kvStore, axios);
 
   let pathPart = link || "";
@@ -166,7 +167,7 @@ export const getStream = async function (params: {
     const { html, workingBase } = winner;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {});
+        kvStore.set("xvideos_learnedDomain", workingBase);
       } catch (e) {}
     }
 
@@ -200,7 +201,6 @@ export const getStream = async function (params: {
 
       let playlist: string | null = null;
       for (const tryUrl of [upgradedHlsUrl, rawHlsUrl].filter((u, i, a) => u && a.indexOf(u) === i)) {
-        if (signal?.aborted) break;
         try {
           const hlsRes = await axios.get(tryUrl, {
             headers: pageHeaders,
@@ -231,9 +231,7 @@ export const getStream = async function (params: {
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           if (line.startsWith("#EXT-X-STREAM-INF:")) {
-            let nextIdx = i + 1;
-            while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
-            const nextLine = lines[nextIdx]?.trim();
+            const nextLine = lines[i + 1]?.trim();
             if (nextLine && !nextLine.startsWith("#")) {
               const subUrl = nextLine.startsWith("http")
                 ? nextLine
@@ -281,28 +279,20 @@ export const getStream = async function (params: {
       }
     }
 
-    const cleanHighUrl = highMatch && highMatch[1] ? highMatch[1].replace(/&amp;/g, "&") : "";
-    const cleanLowUrl = lowMatch && lowMatch[1] ? lowMatch[1].replace(/&amp;/g, "&") : "";
-    const highQual =
-      (hlsVariants[0] && hlsVariants[0].quality) ||
-      (cleanHighUrl.match(/(\d{3,4})p/i) || [])[1] ||
-      "720";
-    const highLabel = `Direct MP4 (${highQual}p High)`;
-
     if (isDownload) {
-      if (cleanHighUrl) {
+      if (highMatch && highMatch[1]) {
         streams.push({
-          server: highLabel,
-          link: cleanHighUrl,
+          server: "Direct MP4 (High Speed 60Mbps)",
+          link: highMatch[1],
           type: "mp4",
-          quality: highQual,
+          quality: "1080",
           headers: streamHeaders,
         });
       }
-      if (cleanLowUrl) {
+      if (lowMatch && lowMatch[1]) {
         streams.push({
           server: "Direct MP4 (Low)",
-          link: cleanLowUrl,
+          link: lowMatch[1],
           type: "mp4",
           quality: "360",
           headers: streamHeaders,
@@ -328,20 +318,20 @@ export const getStream = async function (params: {
           headers: streamHeaders,
         });
       }
-      if (cleanHighUrl) {
+      if (highMatch && highMatch[1]) {
         streams.push({
-          server: highLabel,
-          link: cleanHighUrl,
+          server: "Direct MP4 (High Speed 60Mbps)",
+          link: highMatch[1],
           type: "mp4",
-          quality: highQual,
+          quality: "1080",
           headers: streamHeaders,
         });
       }
       streams.push(...hlsVariants);
-      if (cleanLowUrl) {
+      if (lowMatch && lowMatch[1]) {
         streams.push({
           server: "Direct MP4 (Low)",
-          link: cleanLowUrl,
+          link: lowMatch[1],
           type: "mp4",
           quality: "360",
           headers: streamHeaders,

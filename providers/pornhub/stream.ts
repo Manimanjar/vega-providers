@@ -1,18 +1,34 @@
 import { Stream, ProviderContext } from "../types";
 
-const DEFAULT_BASE_URL = "https://www.pornhub.org";
+const URLS_ENDPOINT =
+  "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
+const DEFAULT_BASE_URL = "https://de.pornhub.com";
 const BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
-const HTTP_ORIGIN_RE = /^https?:\/\//i;
 let memoryCache = { data: null as any, expiresAt: 0 };
 
-async function getBase(kvStore: any): Promise<string> {
+async function getBase(kvStore: any, axios: any): Promise<string> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string") {
+      if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
+        }
+      }
+    } catch (e) {}
+    try {
+      const learned = await kvStore.get("pornhub_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {}
+    try {
+      const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
+      if (cachedRaw) {
+        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && cached.expiresAt > Date.now()) {
+          return String(cached.url).replace(/\/+$/, "");
         }
       }
     } catch (e) {}
@@ -21,44 +37,15 @@ async function getBase(kvStore: any): Promise<string> {
   const now = Date.now();
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["pornhub"];
-    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
-      return String(cachedEntry.url).trim().replace(/\/+$/, "");
+    if (cachedEntry && cachedEntry.url) {
+      return cachedEntry.url.replace(/\/+$/, "");
     }
-  }
-
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
-      if (cachedRaw) {
-        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
-          return String(cached.url).trim().replace(/\/+$/, "");
-        }
-      }
-    } catch (e) {}
-    try {
-      const learned = await kvStore.get("pornhub_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
-        return learned.trim().replace(/\/+$/, "");
-      }
-    } catch (e) {}
   }
 
   return DEFAULT_BASE_URL;
 }
 
-function getDistinctMirrors(baseUrl: string): string[] {
-  const list = [baseUrl, DEFAULT_BASE_URL, "https://de.pornhub.com"];
-  const out: string[] = [];
-  for (const item of list) {
-    const b = String(item || "").trim().replace(/\/+$/, "");
-    if (b && HTTP_ORIGIN_RE.test(b) && out.indexOf(b) === -1) out.push(b);
-  }
-  return out.slice(0, 2);
-}
-
 function extractMediaDefinitions(html: string): any[] {
-  if (typeof html !== "string" || !html) return [];
   const marker = '"mediaDefinitions":';
   const startIdx = html.indexOf(marker);
   if (startIdx === -1) return [];
@@ -107,72 +94,67 @@ function extractMediaDefinitions(html: string): any[] {
   return [];
 }
 
-function normalizeQuality(rawQuality: any, rawHeight: any, fallback: string): { quality: string; height: number } {
-  const qVal = Array.isArray(rawQuality) ? rawQuality[0] : rawQuality;
-  const hNum = parseInt(String(rawHeight || ""), 10) || parseInt(String(qVal || ""), 10) || 0;
-  const qStr = qVal != null && String(qVal).trim() !== "" && !String(qVal).includes(",")
-    ? String(qVal).replace(/p$/i, "").trim()
-    : hNum > 0
-    ? String(hNum)
-    : fallback;
-  return { quality: qStr, height: hNum };
-}
-
-function cleanMediaUrl(raw: any): string {
-  const u = String(raw || "").trim().replace(/\\\//g, "/").replace(/&amp;/g, "&");
-  if (!u || /^javascript:/i.test(u)) return "";
-  if (u.startsWith("//")) return "https:" + u;
-  return HTTP_ORIGIN_RE.test(u) ? u : "";
-}
-
-export const getStream = async function (params: {
+export const getStream = async function ({
+  link,
+  type,
+  signal,
+  providerContext,
+  isDownload,
+}: {
   link: string;
   type: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const { link, signal, providerContext, isDownload } = params || ({} as any);
-  const { axios, commonHeaders, kvStore } = providerContext || ({} as any);
-  if (!axios || !link) return [];
-  if (signal && signal.aborted) return [];
+  const { axios, commonHeaders, kvStore } = providerContext;
+  if (!link) return [];
 
-  let hasOverride = false;
-  if (kvStore && typeof kvStore.get === "function") {
+  const baseUrl = await getBase(kvStore, axios);
+  let pathPart = link;
+  if (link.startsWith("http")) {
     try {
-      const ov = await kvStore.get("baseUrlOverride");
-      if (ov && typeof ov === "string" && HTTP_ORIGIN_RE.test(ov.trim()) && ov.trim().replace(/\/+$/, "") !== DEFAULT_BASE_URL) {
-        hasOverride = true;
-      }
-    } catch (e) {}
-  }
-
-  const baseUrl = await getBase(kvStore);
-  let pathPart = String(link).trim();
-  if (HTTP_ORIGIN_RE.test(pathPart) || pathPart.startsWith("//")) {
-    try {
-      const parsedUrl = new URL(pathPart.startsWith("//") ? "https:" + pathPart : pathPart);
+      const parsedUrl = new URL(link);
       pathPart = parsedUrl.pathname + parsedUrl.search;
-    } catch (e) {}
+    } catch (e) {
+      pathPart = link;
+    }
   }
   if (!pathPart.startsWith("/")) {
     pathPart = "/" + pathPart;
   }
 
-  const candidateBases = getDistinctMirrors(baseUrl);
-  let defs: any[] = [];
-  let effectiveOrigin = baseUrl;
+  const candidateBases = [
+    "https://www.pornhub.org",
+    baseUrl,
+    "https://de.pornhub.com",
+    "https://www.pornhub.com",
+    "https://www.pornhub.net",
+  ]
+    .filter((b, idx, arr) => b && arr.indexOf(b) === idx)
+    .slice(0, 5);
 
-  for (const curBase of candidateBases) {
-    if (signal && signal.aborted) return [];
-    const targetUrl = `${curBase}${pathPart}`;
-    let gotNotFound = false;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (signal && signal.aborted) return [];
-      try {
-        const res = await axios.get(targetUrl, {
+  const raceResult = await new Promise<{
+    defs: any[];
+    effectiveOrigin: string;
+  } | null>((resolve) => {
+    let resolved = false;
+    let pending = candidateBases.length;
+    if (pending === 0) {
+      resolve(null);
+      return;
+    }
+
+    const attemptMirror = (curBase: string, attempt: number) => {
+      if (resolved || signal?.aborted) {
+        pending--;
+        if (pending === 0 && !resolved) resolve(null);
+        return;
+      }
+      const targetUrl = `${curBase}${pathPart}`;
+      axios
+        .get(targetUrl, {
           headers: {
-            ...(commonHeaders || {}),
             "User-Agent":
               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
             Accept:
@@ -185,47 +167,50 @@ export const getStream = async function (params: {
             Cookie: "platform=pc; bs=0",
           },
           signal,
-          timeout: 6000,
+          timeout: 5000,
           maxRedirects: 5,
-        });
-        effectiveOrigin = curBase;
-        if (res && res.request && res.request.responseURL) {
-          try {
-            const origin = new URL(res.request.responseURL).origin.replace(/\/+$/, "");
-            if (origin && HTTP_ORIGIN_RE.test(origin)) {
-              effectiveOrigin = origin;
-              if (!hasOverride && kvStore && typeof kvStore.set === "function") {
-                Promise.resolve(kvStore.set("pornhub_learnedDomain", origin)).catch(() => {});
+        })
+        .then((res: any) => {
+          if (resolved) return;
+          let effectiveOrigin = curBase;
+          if (res.request && res.request.responseURL) {
+            try {
+              effectiveOrigin = new URL(res.request.responseURL).origin.replace(/\/+$/, "");
+              if (effectiveOrigin && effectiveOrigin.startsWith("http") && kvStore) {
+                kvStore.set("pornhub_learnedDomain", effectiveOrigin);
               }
-            }
-          } catch (e) {}
-        }
-        const html = res && typeof res.data === "string" ? res.data : "";
-        const found = extractMediaDefinitions(html);
-        if (found.length > 0) {
-          defs = found;
-          break;
-        }
-        break;
-      } catch (err: any) {
-        if (signal && signal.aborted) return [];
-        const status = err && err.response && err.response.status;
-        if (status === 404 || status === 410) {
-          gotNotFound = true;
-          break;
-        }
-        if ((!status || status >= 500 || status === 429) && attempt === 0) {
-          await new Promise((r) => setTimeout(r, status === 429 ? 500 : 250));
-          continue;
-        }
-        break;
-      }
+            } catch (e) {}
+          }
+          const html = res.data || "";
+          const defs = extractMediaDefinitions(html);
+          if (defs.length > 0) {
+            resolved = true;
+            resolve({ defs, effectiveOrigin });
+            return;
+          }
+          pending--;
+          if (pending === 0 && !resolved) resolve(null);
+        })
+        .catch((err: any) => {
+          if (resolved) return;
+          const status = err?.response?.status;
+          if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 6) {
+            setTimeout(() => attemptMirror(curBase, attempt + 1), 80);
+            return;
+          }
+          pending--;
+          if (pending === 0 && !resolved) resolve(null);
+        });
+    };
+
+    for (const curBase of candidateBases) {
+      attemptMirror(curBase, 1);
     }
-    if (defs.length > 0 || gotNotFound) break;
-  }
+  });
 
-  if (defs.length === 0) return [];
+  if (!raceResult) return [];
 
+  const { defs, effectiveOrigin } = raceResult;
   const streamHeaders = {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -238,23 +223,23 @@ export const getStream = async function (params: {
 
   const hlsDefs = defs
     .filter((d: any) => d && d.format === "hls" && d.videoUrl)
-    .map((d: any) => {
-      const q = normalizeQuality(d.quality, d.height, "1080");
-      return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl) };
-    })
-    .filter((v) => !!v.url)
+    .map((d: any) => ({
+      quality: String(d.quality || d.height || "1080"),
+      height: parseInt(d.height, 10) || parseInt(d.quality, 10) || 0,
+      url: String(d.videoUrl).replace(/\\\//g, "/").replace(/&amp;/g, "&"),
+    }))
     .sort((a, b) => b.height - a.height);
 
   const mp4Defs = defs
     .filter((d: any) => d && d.format === "mp4" && d.videoUrl && !String(d.videoUrl).includes("/video/get_media"))
-    .map((d: any) => {
-      const q = normalizeQuality(d.quality, d.height, "720");
-      return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl) };
-    })
-    .filter((v) => !!v.url)
+    .map((d: any) => ({
+      quality: String(d.quality || d.height || "720"),
+      height: parseInt(d.height, 10) || parseInt(d.quality, 10) || 0,
+      url: String(d.videoUrl).replace(/\\\//g, "/").replace(/&amp;/g, "&"),
+    }))
     .sort((a, b) => b.height - a.height);
 
-  const pushStream = (server: string, url: string, streamType: "m3u8" | "mp4", q: string) => {
+  const pushStream = (server: string, url: string, streamType: "m3u8" | "mp4", q: any) => {
     if (!url || seen.has(url)) return;
     seen.add(url);
     streams.push({
@@ -267,11 +252,21 @@ export const getStream = async function (params: {
   };
 
   if (isDownload) {
-    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
-    hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
+    // Downloads prefer direct MP4 files first, then HLS
+    mp4Defs.forEach((v) => {
+      pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality);
+    });
+    hlsDefs.forEach((v) => {
+      pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality);
+    });
   } else {
-    hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
-    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
+    // Playback: HLS master playlists are native adaptive streaming, followed by direct MP4
+    hlsDefs.forEach((v) => {
+      pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality);
+    });
+    mp4Defs.forEach((v) => {
+      pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality);
+    });
   }
 
   return streams;

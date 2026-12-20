@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.20
+// @vega-version 2.4.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -443,9 +443,6 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
-  if (rawPosts.length === 0) {
-    return [];
-  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -550,11 +547,7 @@ async function getPooledSearchPage(opts) {
   var page = Math.max(1, opts.page || 1);
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
-  var shouldStop = opts.shouldStop;
-  var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
-  var maxFetchesPerCall = typeof opts.maxFetchesPerCall === "number" && opts.maxFetchesPerCall > 0 ? Math.floor(opts.maxFetchesPerCall) : 0;
-  var fetchGapMs = typeof opts.fetchGapMs === "number" && opts.fetchGapMs > 0 ? Math.floor(opts.fetchGapMs) : 0;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
@@ -566,122 +559,72 @@ async function getPooledSearchPage(opts) {
     var fetchedPages = 0;
     var curTermIdx = 0;
     var curTermPage = 1;
-    var termPages = null;
-    var termEmpty = null;
-    var termDup = null;
-    var termDone = null;
     var nextStart = 0;
-    var useTerms = Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function";
-    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts) && (!useTerms || loaded.meta.rr === 1)) {
+    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts)) {
       cached = loaded.meta;
       pool = loaded.posts;
       fetchedPages = loaded.meta.fetchedPages || 0;
       curTermIdx = typeof loaded.meta.curTermIdx === "number" ? loaded.meta.curTermIdx : 0;
       curTermPage = typeof loaded.meta.curTermPage === "number" ? loaded.meta.curTermPage : 1;
-      termPages = Array.isArray(loaded.meta.termPages) ? loaded.meta.termPages.slice() : null;
-      termEmpty = Array.isArray(loaded.meta.termEmpty) ? loaded.meta.termEmpty.slice() : null;
-      termDup = Array.isArray(loaded.meta.termDup) ? loaded.meta.termDup.slice() : null;
-      termDone = Array.isArray(loaded.meta.termDone) ? loaded.meta.termDone.slice() : null;
       nextStart = loaded.meta.nextStart || 0;
     }
     if (extraPosts.length > 0) {
       pool = dedupePosts(extraPosts.concat(pool));
     }
-    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
-    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
-    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
-    var reqStart = isFirstServe ? maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE : pageStarts[page];
-    var wantEnd = isFirstServe ? maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE) : pageEnds[page] !== void 0 && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE;
-    var fetchesThisCall = 0;
-    if (useTerms) {
-      var nTerms = terms.length;
-      if (!termPages || termPages.length !== nTerms) {
-        termPages = [];
-        termEmpty = [];
-        termDup = [];
-        termDone = [];
-        for (var ti = 0; ti < nTerms; ti++) {
-          termPages.push(1);
-          termEmpty.push(0);
-          termDup.push(0);
-          termDone.push(false);
-        }
-        curTermIdx = 0;
-      }
-      var emptyTermStreak = 0;
-      while (pool.length < wantEnd) {
-        if (typeof shouldStop === "function" && shouldStop()) break;
-        if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
-        var activeIdx = -1;
-        for (var step = 0; step < nTerms; step++) {
-          var cand = (curTermIdx + step) % nTerms;
-          if (!termDone[cand]) {
-            activeIdx = cand;
-            break;
-          }
-        }
-        if (activeIdx === -1) break;
-        if (fetchGapMs > 0 && fetchesThisCall > 0) {
-          try {
-            await new Promise(function(r) {
-              setTimeout(r, fetchGapMs);
-            });
-          } catch (e) {
-          }
-          if (typeof shouldStop === "function" && shouldStop()) break;
-        }
-        var currentTerm = terms[activeIdx];
-        var reqPage = termPages[activeIdx];
+    var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
+    if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
+      var emptyStreak = 0;
+      var dupStreak = 0;
+      while (pool.length < wantEnd && curTermIdx < terms.length) {
+        var currentTerm = terms[curTermIdx];
         var pagePosts = [];
-        fetchesThisCall++;
         try {
-          pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
+          pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
         } catch (e) {
           pagePosts = [];
         }
-        var retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
-        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop()) && !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)) {
-          fetchesThisCall++;
+        if (pagePosts.length === 0) {
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
             });
-            pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
+            pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
           } catch (e) {
             pagePosts = [];
           }
-          retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
         }
-        if (typeof shouldStop === "function" && shouldStop()) break;
-        termPages[activeIdx] = reqPage + 1;
-        curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
-          termEmpty[activeIdx]++;
-          if (retireNow || reqPage === 1 || termEmpty[activeIdx] >= 2) {
-            termDone[activeIdx] = true;
-            emptyTermStreak++;
-            if (pool.length === 0 && emptyTermStreak >= 4) break;
+          emptyStreak++;
+          if (emptyStreak >= 2) {
+            emptyStreak = 0;
+            curTermIdx++;
+            curTermPage = 1;
+            dupStreak = 0;
+            continue;
+          } else {
+            curTermPage++;
+            continue;
           }
-          continue;
         }
-        termEmpty[activeIdx] = 0;
-        emptyTermStreak = 0;
+        emptyStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
+        curTermPage++;
         if (pool.length === before) {
-          termDup[activeIdx]++;
-          if (termDup[activeIdx] >= 8) {
-            termDone[activeIdx] = true;
+          dupStreak++;
+          if (dupStreak >= 8) {
+            dupStreak = 0;
+            curTermIdx++;
+            curTermPage = 1;
           }
         } else {
-          termDup[activeIdx] = 0;
+          dupStreak = 0;
         }
       }
     } else if (typeof fetchSitePage === "function") {
       var emptyStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd) {
-        if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
         try {
@@ -689,7 +632,7 @@ async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
+        if (pagePosts.length === 0) {
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -700,7 +643,6 @@ async function getPooledSearchPage(opts) {
           }
         }
         fetchedPages = sp;
-        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 3) break;
@@ -717,10 +659,13 @@ async function getPooledSearchPage(opts) {
         }
       }
     }
+    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
+    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
+    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
     var start;
     var end;
     if (isFirstServe) {
-      start = reqStart;
+      start = nextStart > 0 ? nextStart : (page - 1) * PAGE;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -733,18 +678,11 @@ async function getPooledSearchPage(opts) {
       if (start + slice.length > nextStart) {
         nextStart = start + slice.length;
       }
-    } else if (isFirstServe && slice.length === 0) {
-      delete pageStarts[page];
     }
     await writeChunkedPool(kvStore, key, pool, {
-      rr: useTerms ? 1 : 0,
       fetchedPages,
       curTermIdx,
       curTermPage,
-      termPages,
-      termEmpty,
-      termDup,
-      termDone,
       nextStart,
       pageStarts,
       pageEnds,
@@ -1032,7 +970,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -1239,187 +1177,13 @@ function formatDuration(totalSeconds) {
   var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
   return (h > 0 ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 }
-function decodeHtmlEntities(input) {
-  var named = {
-    amp: "&",
-    lt: "<",
-    gt: ">",
-    quot: '"',
-    apos: "'",
-    nbsp: " ",
-    iexcl: "\xA1",
-    cent: "\xA2",
-    pound: "\xA3",
-    copy: "\xA9",
-    laquo: "\xAB",
-    reg: "\xAE",
-    deg: "\xB0",
-    plusmn: "\xB1",
-    acute: "\xB4",
-    micro: "\xB5",
-    middot: "\xB7",
-    raquo: "\xBB",
-    frac14: "\xBC",
-    frac12: "\xBD",
-    frac34: "\xBE",
-    iquest: "\xBF",
-    times: "\xD7",
-    divide: "\xF7",
-    Agrave: "\xC0",
-    Aacute: "\xC1",
-    Acirc: "\xC2",
-    Atilde: "\xC3",
-    Auml: "\xC4",
-    Aring: "\xC5",
-    AElig: "\xC6",
-    Ccedil: "\xC7",
-    Egrave: "\xC8",
-    Eacute: "\xC9",
-    Ecirc: "\xCA",
-    Euml: "\xCB",
-    Igrave: "\xCC",
-    Iacute: "\xCD",
-    Icirc: "\xCE",
-    Iuml: "\xCF",
-    ETH: "\xD0",
-    Ntilde: "\xD1",
-    Ograve: "\xD2",
-    Oacute: "\xD3",
-    Ocirc: "\xD4",
-    Otilde: "\xD5",
-    Ouml: "\xD6",
-    Oslash: "\xD8",
-    Ugrave: "\xD9",
-    Uacute: "\xDA",
-    Ucirc: "\xDB",
-    Uuml: "\xDC",
-    Yacute: "\xDD",
-    THORN: "\xDE",
-    szlig: "\xDF",
-    agrave: "\xE0",
-    aacute: "\xE1",
-    acirc: "\xE2",
-    atilde: "\xE3",
-    auml: "\xE4",
-    aring: "\xE5",
-    aelig: "\xE6",
-    ccedil: "\xE7",
-    egrave: "\xE8",
-    eacute: "\xE9",
-    ecirc: "\xEA",
-    euml: "\xEB",
-    igrave: "\xEC",
-    iacute: "\xED",
-    icirc: "\xEE",
-    iuml: "\xEF",
-    eth: "\xF0",
-    ntilde: "\xF1",
-    ograve: "\xF2",
-    oacute: "\xF3",
-    ocirc: "\xF4",
-    otilde: "\xF5",
-    ouml: "\xF6",
-    oslash: "\xF8",
-    ugrave: "\xF9",
-    uacute: "\xFA",
-    ucirc: "\xFB",
-    uuml: "\xFC",
-    yacute: "\xFD",
-    thorn: "\xFE",
-    yuml: "\xFF",
-    OElig: "\u0152",
-    oelig: "\u0153",
-    Scaron: "\u0160",
-    scaron: "\u0161",
-    Yuml: "\u0178",
-    ensp: " ",
-    emsp: " ",
-    thinsp: " ",
-    ndash: "\u2013",
-    mdash: "\u2014",
-    lsquo: "\u2018",
-    rsquo: "\u2019",
-    sbquo: "\u201A",
-    ldquo: "\u201C",
-    rdquo: "\u201D",
-    bdquo: "\u201E",
-    hellip: "\u2026",
-    bull: "\u2022",
-    prime: "\u2032",
-    Prime: "\u2033",
-    euro: "\u20AC",
-    trade: "\u2122",
-    hearts: "\u2665",
-    larr: "\u2190",
-    uarr: "\u2191",
-    rarr: "\u2192",
-    darr: "\u2193",
-    harr: "\u2194",
-    ordf: "\xAA",
-    ordm: "\xBA",
-    sect: "\xA7",
-    para: "\xB6",
-    sup1: "\xB9",
-    sup2: "\xB2",
-    sup3: "\xB3",
-    spades: "\u2660",
-    clubs: "\u2663",
-    diams: "\u2666",
-    starf: "\u2605"
-  };
-  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, function(full, ent) {
-    if (ent[0] === "#") {
-      var code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-      if (!isFinite(code) || code <= 0 || code > 1114111) return full;
-      try {
-        return typeof String.fromCodePoint === "function" ? String.fromCodePoint(code) : code <= 65535 ? String.fromCharCode(code) : full;
-      } catch (e) {
-        return full;
-      }
-    }
-    return named[ent] !== void 0 ? named[ent] : named[ent.toLowerCase()] !== void 0 ? named[ent.toLowerCase()] : full;
-  });
-}
-function normalizeXvideosThumb(raw) {
-  var url = String(raw || "").trim();
-  if (!url) return "";
-  if (url.indexOf("data:") === 0 || url.indexOf("lightbox-blank.gif") !== -1) return "";
-  if (url.indexOf("//") === 0) url = "https:" + url;
-  url = url.replace(/THUMBNUM/g, "1");
-  return url;
-}
-function pickBestSrcset(srcset) {
-  var raw = String(srcset || "").trim();
-  if (!raw) return "";
-  var parts = raw.split(",");
-  var bestUrl = "";
-  var bestScore = -1;
-  for (var i = 0; i < parts.length; i++) {
-    var tokens = parts[i].trim().split(/\s+/);
-    var u = tokens[0] || "";
-    if (!u) continue;
-    var desc = tokens[1] || "";
-    var score = parseFloat(desc) || i + 1;
-    if (score >= bestScore) {
-      bestScore = score;
-      bestUrl = u;
-    }
-  }
-  return bestUrl;
-}
-function extractVideoIdKey(link) {
-  var s = String(link || "");
-  var m = s.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
-  if (m) return "id:" + (m[1] || m[2]).toLowerCase();
-  return s.split("#")[0].replace(/\/+$/, "").toLowerCase();
-}
 async function getBase(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         var cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -1445,37 +1209,36 @@ async function getBase(kvStore, axios) {
     } catch (e) {
     }
   }
+  if (axios) {
+    try {
+      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
+      if (res.data && typeof res.data === "object") {
+        memoryCache.data = res.data;
+        memoryCache.expiresAt = now + 36e5;
+        var entry = res.data["xvideos"];
+        if (entry && entry.url) {
+          var cleanEntry = entry.url.replace(/\/+$/, "");
+          if (kvStore && typeof kvStore.set === "function") {
+            try {
+              await kvStore.set(
+                BASE_CACHE_KEY,
+                JSON.stringify({ url: cleanEntry, expiresAt: now + 36e5 })
+              );
+            } catch (e) {
+            }
+          }
+          return cleanEntry;
+        }
+      }
+    } catch (e) {
+    }
+  }
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var learned = await kvStore.get("xvideos_learnedDomain");
       if (learned && typeof learned === "string" && learned.startsWith("http")) {
         return learned.replace(/\/+$/, "");
       }
-    } catch (e) {
-    }
-  }
-  memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
-  memoryCache.expiresAt = now + 3e5;
-  if (axios && typeof axios.get === "function") {
-    try {
-      Promise.resolve(axios.get(URLS_ENDPOINT, { timeout: 2500 })).then(function(res) {
-        if (res && res.data && typeof res.data === "object") {
-          memoryCache.data = res.data;
-          memoryCache.expiresAt = Date.now() + 36e5;
-          var entry = res.data["xvideos"];
-          if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
-            var cleanEntry = String(entry.url).replace(/\/+$/, "");
-            Promise.resolve(
-              kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 36e5 })
-              )
-            ).catch(function() {
-            });
-          }
-        }
-      }).catch(function() {
-      });
     } catch (e) {
     }
   }
@@ -1488,8 +1251,7 @@ function updateLearnedDomain(res, baseUrl, kvStore) {
       var parsed = new URL(finalUrl);
       var origin = parsed.origin;
       if (origin && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
-        Promise.resolve(kvStore.set("xvideos_learnedDomain", origin)).catch(function() {
-        });
+        kvStore.set("xvideos_learnedDomain", origin);
       }
     }
   } catch (e) {
@@ -1526,11 +1288,10 @@ function interleavePosts(groups) {
     if (!post || !post.link) {
       return false;
     }
-    var key = extractVideoIdKey(post.link);
-    if (!key || seen.has(key)) {
+    if (seen.has(post.link)) {
       return false;
     }
-    seen.add(key);
+    seen.add(post.link);
     return true;
   });
 }
@@ -1559,29 +1320,21 @@ async function parseVideoGrid(options) {
     for (var bi = 0; bi < uniqueBases.length; bi++) {
       var currentBase = uniqueBases[bi];
       var targetUrl = url;
-      var pathMatch = String(url || "").match(/^https?:\/\/[^\/]+(\/.*)?$/i);
-      if (pathMatch) {
-        targetUrl = currentBase + (pathMatch[1] || "/");
+      try {
+        var parsedTarget = new URL(url);
+        targetUrl = currentBase + parsedTarget.pathname + parsedTarget.search;
+      } catch (e) {
       }
-      if (signal && signal.aborted) break;
-      var notFound = false;
-      var rateLimited = false;
-      for (var attempt = 0; attempt < 3; attempt++) {
+      for (var attempt = 0; attempt < 2; attempt++) {
         try {
-          var reqHeaders = Object.assign({}, commonHeaders);
-          var headerKeys = Object.keys(reqHeaders);
-          for (var hk = 0; hk < headerKeys.length; hk++) {
-            var lk = headerKeys[hk].toLowerCase();
-            if (lk === "sec-ch-ua" || lk === "sec-ch-ua-mobile" || lk === "sec-ch-ua-platform") {
-              delete reqHeaders[headerKeys[hk]];
-            }
-          }
-          reqHeaders["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-          reqHeaders.Referer = currentBase + "/";
-          reqHeaders.Accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
           res = await axios.get(targetUrl, {
             timeout: 1e4,
-            headers: reqHeaders,
+            headers: Object.assign({}, commonHeaders, {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              Referer: currentBase + "/",
+              Origin: currentBase,
+              Accept: "*/*"
+            }),
             signal,
             maxRedirects: 5
           });
@@ -1589,41 +1342,22 @@ async function parseVideoGrid(options) {
           break;
         } catch (e) {
           lastErr = e;
-          if (signal && signal.aborted) break;
           var status = e && e.response && e.response.status;
           var code = e && e.code;
-          if (status === 404 || status === 410) {
-            notFound = true;
-            if (typeof options.onNotFound === "function") options.onNotFound();
-            break;
-          }
-          if (status === 429) {
-            rateLimited = true;
-            if (attempt < 2) {
-              await new Promise(function(resolve) {
-                setTimeout(resolve, attempt === 0 ? 1800 : 3200);
-              });
-              continue;
-            }
-            break;
-          }
-          if ((code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
+          if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
             await new Promise(function(resolve) {
-              setTimeout(resolve, 250);
+              setTimeout(resolve, status === 429 ? 1200 : 250);
             });
             continue;
           }
           break;
         }
       }
-      if (notFound || rateLimited || signal && signal.aborted) break;
       if (res && res.status === 200) break;
     }
-    if (signal && signal.aborted) return [];
     if (!res) throw lastErr || new Error("no response from any mirror");
     updateLearnedDomain(res, activeBase, kvStore);
-    var html = res && typeof res.data === "string" ? res.data : "";
-    if (!html) return [];
+    var html = res.data;
     var $ = cheerio.load(html);
     var posts = [];
     var seenVideoIds = /* @__PURE__ */ new Set();
@@ -1632,32 +1366,17 @@ async function parseVideoGrid(options) {
       var titleLink = $el.find("p.title a, .thumb-under p.title a, .title a").first();
       var rawTitle = titleLink.attr("title") || "";
       if (!rawTitle) {
-        try {
-          if (typeof titleLink.clone === "function") {
-            var cloned = titleLink.clone();
-            var spans = cloned.find("span");
-            if (spans && typeof spans.remove === "function") spans.remove();
-            rawTitle = String(cloned.text() || "").trim();
-          } else {
-            rawTitle = String(titleLink.text() || "").trim();
-          }
-        } catch (eTitle) {
-          rawTitle = String(titleLink.text() || "").trim();
-        }
+        var cloned = titleLink.clone();
+        cloned.find("span").remove();
+        rawTitle = cloned.text().trim();
       }
       var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || $el.find("a").first().attr("href") || "";
-      if (!rawHref || rawHref === "#" || !/\/video(?:\.|\/)/i.test(rawHref)) return;
+      if (!rawHref) return;
       if (!rawTitle || /^(?:1080p?|720p?|480p?|4k|hd|cc|sd)(?:\s*(?:cc|hd))*$/i.test(rawTitle.trim())) {
         var parts = rawHref.split("/").filter(Boolean);
         var slug = parts[parts.length - 1] || "";
-        var spacedSlug = slug.replace(/[_-]+/g, " ");
-        try {
-          rawTitle = decodeURIComponent(spacedSlug);
-        } catch (eUri) {
-          rawTitle = spacedSlug;
-        }
+        rawTitle = decodeURIComponent(slug.replace(/[_-]+/g, " "));
       }
-      rawTitle = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
       var idMatch = rawHref.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
       var videoId = idMatch ? idMatch[1] || idMatch[2] : rawHref;
       if (seenVideoIds.has(videoId)) {
@@ -1665,7 +1384,8 @@ async function parseVideoGrid(options) {
       }
       seenVideoIds.add(videoId);
       var img = $el.find("img").first();
-      var image = normalizeXvideosThumb(img.attr("data-src")) || normalizeXvideosThumb(pickBestSrcset(img.attr("data-srcset"))) || normalizeXvideosThumb(img.attr("src")) || "";
+      var rawSrcset = (img.attr("data-srcset") || "").split(",")[0].trim().split(/\s+/)[0];
+      var image = img.attr("data-src") || rawSrcset || img.attr("src") || "";
       var duration = $el.find(".duration, .video-duration").first().text().trim();
       var durationSec = 0;
       if (duration) {
@@ -1690,8 +1410,6 @@ async function parseVideoGrid(options) {
       var cornerTag = durationText ? hdTag ? durationText + " \u2022 " + hdTag : durationText : hdTag || void 0;
       var cleanHref = rawHref.replace(/\/THUMBNUM\//gi, "/0/");
       var absoluteLink = cleanHref.startsWith("http") ? cleanHref : activeBase + (cleanHref.startsWith("/") ? "" : "/") + cleanHref;
-      if (options.filter3D && !isReal3DCard(rawTitle, cleanHref)) return;
-      if (options.filterCatRe && !matchesCardCategory(rawTitle, cleanHref, options.filterCatRe)) return;
       posts.push({
         title: rawTitle,
         link: absoluteLink,
@@ -1701,18 +1419,12 @@ async function parseVideoGrid(options) {
         cornerTag
       });
     });
-    if (seenVideoIds.size === 0 && typeof options.onEmpty === "function") {
-      options.onEmpty();
-    }
     posts.sort(function(a, b2) {
       return compareTitle(a.title || "", b2.title || "");
     });
     return posts;
   } catch (err) {
-    var errSt = err && err.response && err.response.status;
-    if (errSt !== 404 && errSt !== 410) {
-      console.error("XVideos posts error:", err && err.message ? err.message : err);
-    }
+    console.error("XVideos posts error:", err && err.message ? err.message : err);
     return [];
   }
 }
@@ -1721,76 +1433,6 @@ function getCategory(filter) {
     return category.filter === filter;
   });
 }
-var XV_3D_PROOF_RE = /\b(3d|3dx|3d-?animation|3d-?hentai|3d-?cartoon|sfm|s2fm|source[\s_-]*filmmaker|blender|mmd|cgi|daz[\s_-]*3d|daz3d|koikatsu|honey[\s_-]*select|virt[\s_-]*a[\s_-]*mate|vam|unreal[\s_-]*engine|gameplay|walkthrough|visual[\s_-]*novel|ren'?py|all[\s_-]+sex[\s_-]+scenes|full[\s_-]+game|being[\s_-]+a[\s_-]+d\.?i\.?k\.?|treasure[\s_-]+of[\s_-]+nadia|lust[\s_-]+epidemic|milfy[\s_-]+city|freshwomen|sisters[\s_-]+in[\s_-]+sin|lust[\s_-]+(?:&|and)[\s_-]+passion|secret[\s_-]+of[\s_-]+the[\s_-]+house|above[\s_-]+the[\s_-]+clouds|wild[\s_-]+life|subverse|sims[\s_-]*[234]|render|siren[\s_-]*ai|3d[\s_-]+ai|ai[\s_-]+3d)\b/i;
-function isReal3DCard(title, href) {
-  var text = String(title || "") + " " + String(href || "").replace(/[_\/-]+/g, " ");
-  return XV_3D_PROOF_RE.test(text);
-}
-function matchesCardCategory(title, href, re) {
-  if (!re) return true;
-  var text = String(title || "") + " " + String(href || "").replace(/[_\/-]+/g, " ");
-  return re.test(text);
-}
-var XV_3D_HOME_HUBS = [
-  "tag:3d",
-  "tag:3d-animation",
-  "tag:3d-hentai",
-  "tag:3d-cartoon",
-  "tag:sfm",
-  "tag:source-filmmaker",
-  "tag:virt-a-mate",
-  "tag:koikatsu"
-];
-var XV_3D_CAT_SPECS = {
-  family: {
-    re: /\b(family|families|stepfamily|step[\s_-]*family|taboo|incest)\b/i,
-    terms: ["family 3d", "stepfamily 3d", "family sfm", "family gameplay"]
-  },
-  incest: {
-    re: /\b(family|families|stepfamily|step[\s_-]*family|taboo|incest|step)\b/i,
-    terms: ["taboo sfm", "taboo gameplay", "stepfamily 3d", "taboo 3d", "stepfamily sfm"]
-  },
-  rel_sister: {
-    re: /\b(sister|sisters|stepsister|stepsisters|stepsis|step[\s_-]*sis|step[\s_-]*sister|sis|cousin)\b/i,
-    terms: ["sister 3d", "sister sfm", "sister gameplay", "stepsister 3d", "stepsis 3d"]
-  },
-  rel_brother: {
-    re: /\b(brother|brothers|stepbrother|stepbrothers|stepbro|step[\s_-]*bro|step[\s_-]*brother|bro)\b/i,
-    terms: ["brother 3d", "stepbro 3d", "stepbrother 3d", "brother sfm", "brother gameplay"]
-  },
-  rel_mom: {
-    re: /\b(mom|moms|mother|mothers|stepmom|stepmother|step[\s_-]*mom|step[\s_-]*mother|mommy|milf)\b/i,
-    terms: ["mom sfm", "mom 3d", "stepmom 3d", "mom gameplay", "stepmom sfm"]
-  },
-  rel_daughter: {
-    re: /\b(daughter|daughters|stepdaughter|step[\s_-]*daughter|granddaughter)\b/i,
-    terms: ["daughter 3d", "stepdaughter 3d", "stepdaughter sfm", "daughter sfm", "daughter gameplay"]
-  },
-  rel_father: {
-    re: /\b(father|dad|dads|stepfather|stepdad|step[\s_-]*dad|step[\s_-]*father|daddy|dilf)\b/i,
-    terms: ["stepdad 3d", "daddy 3d", "father 3d", "dad 3d", "dad sfm"]
-  },
-  rel_aunt: {
-    re: /\b(aunt|aunts|auntie|aunty|stepaunt|step[\s_-]*aunt)\b/i,
-    terms: ["aunt cass 3d", "aunt 3d", "aunt sfm", "aunt gameplay"]
-  },
-  rel_grandma: {
-    re: /\b(grandma|grandmother|granny|grannies|gilf)\b/i,
-    terms: ["grandma 3d", "granny 3d", "grandma gameplay", "grandmother 3d"]
-  },
-  rel_grandpa: {
-    re: /\b(grandpa|grandfather|grand[\s_-]*pa|grandad)\b/i,
-    terms: ["grandpa 3d", "grandfather 3d", "grandpa gameplay"]
-  },
-  rel_son: {
-    re: /\b(son|sons|stepson|step[\s_-]*son|grandson)\b/i,
-    terms: ["stepson 3d", "son 3d", "stepson sfm", "son gameplay"]
-  },
-  rel_other: {
-    re: /\b(uncle|niece|nephew|step[\s_-]*uncle|step[\s_-]*niece|step[\s_-]*nephew)\b/i,
-    terms: ["uncle 3d", "niece 3d", "nephew 3d", "nephew gameplay", "uncle sfm", "niece sfm"]
-  }
-};
 async function get3DPostsForFilter(ctx, filter, page) {
   var baseUrl = ctx.baseUrl;
   var axios = ctx.axios;
@@ -1799,24 +1441,14 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var signal = ctx.signal;
   var kvStore = ctx.kvStore;
   if (filter === "homepage" || !filter) {
-    var deadHubs = {};
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_home_v5",
+      query: "xvideos_3d_home",
       page,
-      terms: XV_3D_HOME_HUBS,
-      maxFetchesPerCall: 4,
-      fetchGapMs: 150,
-      shouldStop: function() {
-        return Boolean(signal && signal.aborted);
-      },
-      shouldRetireTerm: function(term) {
-        return Boolean(deadHubs[term]);
-      },
+      terms: THREE_D_KEYWORD_STRINGS,
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
-        var slug = term.slice(4);
-        var targetUrl = pageIndex > 0 ? baseUrl + "/tags/" + encodeURIComponent(slug) + "/" + pageIndex + "/" : baseUrl + "/tags/" + encodeURIComponent(slug) + "/";
+        var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
         return parseVideoGrid({
           url: targetUrl,
           baseUrl,
@@ -1824,34 +1456,29 @@ async function get3DPostsForFilter(ctx, filter, page) {
           cheerio,
           commonHeaders,
           signal,
-          kvStore,
-          onNotFound: function() {
-            deadHubs[term] = true;
-          },
-          onEmpty: function() {
-            deadHubs[term] = true;
-          }
+          kvStore
         });
       }
     });
   }
-  var spec = XV_3D_CAT_SPECS[filter];
-  var catTerms = spec ? spec.terms : [filter.replace(/^rel_/, "") + " 3d", filter.replace(/^rel_/, "") + " sfm"];
-  var catRe = spec ? spec.re : null;
-  var deadCatTerms = {};
+  var category = getCategory(filter);
+  var queries = category && category.xvideosQueries ? category.xvideosQueries : [];
+  if (queries.length === 0) {
+    queries = [filter.replace(/^rel_/, "")];
+  }
+  var catTerms = [];
+  for (var qi = 0; qi < queries.length; qi++) {
+    var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
+    if (rawQ) {
+      catTerms.push(rawQ + " 3d");
+      catTerms.push(rawQ + " animation");
+    }
+  }
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_3d_cat_v5_" + filter,
+    query: "xvideos_3d_cat_" + filter,
     page,
     terms: catTerms,
-    maxFetchesPerCall: 6,
-    fetchGapMs: 150,
-    shouldStop: function() {
-      return Boolean(signal && signal.aborted);
-    },
-    shouldRetireTerm: function(term) {
-      return Boolean(deadCatTerms[term]);
-    },
     fetchTermPage: function(term, sp) {
       var pageIndex = Math.max(0, sp - 1);
       var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -1862,27 +1489,16 @@ async function get3DPostsForFilter(ctx, filter, page) {
         cheerio,
         commonHeaders,
         signal,
-        kvStore,
-        filter3D: true,
-        filterCatRe: catRe,
-        onNotFound: function() {
-          deadCatTerms[term] = true;
-        },
-        onEmpty: function() {
-          deadCatTerms[term] = true;
-        }
+        kvStore
       });
     }
   });
 }
 var getPostsImpl = async function(params) {
-  if (!params) return [];
   var filter = params.filter;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
-  if (signal && signal.aborted) return [];
-  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -1898,7 +1514,8 @@ var getPostsImpl = async function(params) {
     kvStore
   };
   if (await is3DOn(kvStore)) {
-    return await get3DPostsForFilter(threeDContext, filter, page) || [];
+    var threeDPosts = await get3DPostsForFilter(threeDContext, filter, page);
+    if (threeDPosts && threeDPosts.length > 0) return threeDPosts;
   }
   if (category && category.mode === "keep_existing") {
     var pNum = page > 1 ? page - 1 : 0;
@@ -1928,72 +1545,45 @@ var getPostsImpl = async function(params) {
     return dedupeAcrossPages(kvStore, "xvideos:homepage", homePosts, page);
   }
   if (category && category.mode === "multi_query") {
-    var XV_BLOCKED_TERMS = { "younger brother": 1, "daddy daughter": 1, "incest": 1 };
-    var rawQueries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
-    var seenQ = {};
-    var queries = [];
-    for (var qi = 0; qi < rawQueries.length; qi++) {
-      var cleanQ = String(rawQueries[qi] || "").replace(/\+/g, " ").trim().toLowerCase();
-      if (!cleanQ || XV_BLOCKED_TERMS[cleanQ] || seenQ[cleanQ]) continue;
-      seenQ[cleanQ] = true;
-      queries.push(cleanQ);
-    }
+    var queries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
     if (queries.length === 0) {
       return [];
     }
     var fetchTermPage = async function(tp) {
       var pageIndex2 = Math.max(0, tp - 1);
-      var batchSize = 1;
-      var numBatches = Math.max(1, Math.ceil(queries.length / batchSize));
-      var batchIdx = pageIndex2 % numBatches;
-      var sitePage = Math.floor(pageIndex2 / numBatches);
-      var startIdx = batchIdx * batchSize;
-      var selected = queries.slice(startIdx, startIdx + batchSize);
       var termResults = [];
-      for (var bi = 0; bi < selected.length; bi++) {
-        if (signal && signal.aborted) break;
-        var targetUrl2 = baseUrl + "/?k=" + encodeURIComponent(selected[bi]) + "&p=" + sitePage;
-        var resGrid = await parseVideoGrid({
-          url: targetUrl2,
-          baseUrl,
-          axios,
-          cheerio,
-          commonHeaders,
-          signal,
-          kvStore
-        });
-        termResults.push(resGrid);
-        if (bi + 1 < selected.length && !(signal && signal.aborted)) {
+      for (var b = 0; b < queries.length; b += 4) {
+        var batch = queries.slice(b, b + 4);
+        var batchRes = await Promise.all(
+          batch.map(function(query) {
+            var targetUrl2 = baseUrl + "/?k=" + encodeURIComponent(String(query).replace(/\+/g, " ")) + "&p=" + pageIndex2;
+            return parseVideoGrid({
+              url: targetUrl2,
+              baseUrl,
+              axios,
+              cheerio,
+              commonHeaders,
+              signal,
+              kvStore
+            });
+          })
+        );
+        for (var bi = 0; bi < batchRes.length; bi++) termResults.push(batchRes[bi]);
+        if (b + 4 < queries.length) {
           await new Promise(function(r) {
-            setTimeout(r, 150);
+            setTimeout(r, 120);
           });
-        }
-      }
-      if (termResults.length === 0 || termResults[0] && termResults[0].length === 0) {
-        var nextIdx = (batchIdx + 1) % queries.length;
-        if (nextIdx !== batchIdx && !(signal && signal.aborted)) {
-          var fbUrl = baseUrl + "/?k=" + encodeURIComponent(queries[nextIdx]) + "&p=" + sitePage;
-          var fbGrid = await parseVideoGrid({
-            url: fbUrl,
-            baseUrl,
-            axios,
-            cheerio,
-            commonHeaders,
-            signal,
-            kvStore
-          });
-          if (fbGrid && fbGrid.length > 0) termResults.push(fbGrid);
         }
       }
       var merged = interleavePosts(termResults);
-      merged.sort(function(a, b) {
-        return compareTitle(a.title || "", b.title || "");
+      merged.sort(function(a, b2) {
+        return compareTitle(a.title || "", b2.title || "");
       });
       return merged;
     };
     return getPooledCategoryPage({
       kvStore,
-      filter: "xvideos_v3_" + filter,
+      filter,
       page,
       fetchTermPage
     });
@@ -2026,9 +1616,7 @@ var getPostsImpl = async function(params) {
     targetUrl = baseUrl + filter + "&p=" + pageIndex;
   } else {
     var pageIndex = Math.max(0, page - 1);
-    var normPath = filter.startsWith("/") ? filter : "/" + filter;
-    normPath = normPath.replace(/\/+$/, "") + "/";
-    targetUrl = pageIndex > 0 ? baseUrl + normPath + pageIndex + "/" : baseUrl + normPath;
+    targetUrl = pageIndex > 0 ? baseUrl + filter + pageIndex + "/" : baseUrl + filter;
   }
   var fallbackPosts = await parseVideoGrid({
     url: targetUrl,
@@ -2046,51 +1634,26 @@ var getPosts = async function(params) {
   return groupSeriesPosts(keepLongEnough(posts || []));
 };
 var getSearchPostsImpl = async function(params) {
-  if (!params) return [];
   var searchQuery = params.searchQuery;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
-  if (signal && signal.aborted) return [];
-  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
   var baseUrl = await getBase(kvStore, axios);
-  var rawQ = String(searchQuery || "").trim();
-  if (!rawQ) return [];
-  var normQuery = rawQ.toLowerCase().replace(/\s+/g, " ");
+  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
   var threeDOn = await is3DOn(kvStore);
   if (threeDOn) {
-    var eff3DQ = /\bincest\b/i.test(normQuery) ? normQuery.replace(/\bincest\b/gi, "taboo").replace(/\s+/g, " ").trim() : normQuery;
-    var qWords = eff3DQ.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(function(w) {
-      return w.length >= 2;
+    var terms = THREE_D_KEYWORD_STRINGS.map(function(kw) {
+      return normQuery + " " + kw;
     });
-    var queryFilterRe = null;
-    if (qWords.length > 0) {
-      var lookaheads = qWords.map(function(w) {
-        var esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        return "(?=.*\\b" + esc + ")";
-      }).join("");
-      queryFilterRe = new RegExp(lookaheads, "i");
-    }
-    var terms = [eff3DQ, eff3DQ + " 3d", eff3DQ + " sfm", eff3DQ + " gameplay"];
-    var dead3DTerms = {};
-    var plain3DEmpty = false;
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_v5:" + normQuery,
+      query: "3d:" + normQuery,
       page,
       terms,
-      maxFetchesPerCall: 6,
-      fetchGapMs: 150,
-      shouldStop: function() {
-        return plain3DEmpty || Boolean(signal && signal.aborted);
-      },
-      shouldRetireTerm: function(term) {
-        return Boolean(dead3DTerms[term]);
-      },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
         var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -2101,26 +1664,14 @@ var getSearchPostsImpl = async function(params) {
           cheerio,
           commonHeaders,
           signal,
-          kvStore,
-          filter3D: true,
-          filterCatRe: queryFilterRe,
-          onNotFound: function() {
-            dead3DTerms[term] = true;
-            if (term === eff3DQ && sp === 1) plain3DEmpty = true;
-          },
-          onEmpty: function() {
-            dead3DTerms[term] = true;
-            if (term === eff3DQ && sp === 1) plain3DEmpty = true;
-          }
+          kvStore
         });
       }
     });
   }
-  var effectiveQ = /\bincest\b/i.test(rawQ) ? rawQ.replace(/\bincest\b/gi, "taboo").replace(/\s+/g, " ").trim() : rawQ;
-  var hitNotFound = false;
   var fetchSitePage = function(sp) {
     var pageIndex = Math.max(0, sp - 1);
-    var targetUrl = baseUrl + "/?k=" + encodeURIComponent(effectiveQ) + "&sort=length&p=" + pageIndex;
+    var targetUrl = baseUrl + "/?k=" + encodeURIComponent(searchQuery.trim()) + "&sort=length&p=" + pageIndex;
     return parseVideoGrid({
       url: targetUrl,
       baseUrl,
@@ -2128,20 +1679,14 @@ var getSearchPostsImpl = async function(params) {
       cheerio,
       commonHeaders,
       signal,
-      kvStore,
-      onNotFound: function() {
-        hitNotFound = true;
-      }
+      kvStore
     });
   };
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_v3:" + normQuery,
+    query: normQuery,
     page,
-    fetchSitePage,
-    shouldStop: function() {
-      return hitNotFound || Boolean(signal && signal.aborted);
-    }
+    fetchSitePage
   });
 };
 var getSearchPosts = async function(params) {

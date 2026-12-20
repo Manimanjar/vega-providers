@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.20
+// @vega-version 2.4.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -65,7 +65,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -113,7 +113,7 @@ function parsePartTitle(title) {
 function isExplicitSeriesTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -256,12 +256,9 @@ async function fetchSeriesParts(opts) {
             rawTitle = cloned.text().trim();
           }
           var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || "";
-          if (!rawHref || !rawTitle || !/\/video(?:\.|\/)/i.test(rawHref)) return;
+          if (!rawHref || !rawTitle) return;
           var img = $el.find("img").first();
-          var rawImg = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
-          rawImg = String(rawImg).split(",")[0].trim().split(/\s+/)[0];
-          if (rawImg.indexOf("data:") === 0 || rawImg.indexOf("lightbox-blank.gif") !== -1) rawImg = "";
-          var image = rawImg.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
+          var image = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
           var durText = $el.find(".duration, .video-duration").first().text().trim();
           var durSec3 = 0;
           var mm = durText.match(/(\d+)\s*min/i);
@@ -381,7 +378,7 @@ async function getBase(kvStore, axios) {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -397,6 +394,13 @@ async function getBase(kvStore, axios) {
   }
   if (kvStore && typeof kvStore.get === "function") {
     try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {
+    }
+    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
@@ -406,17 +410,10 @@ async function getBase(kvStore, axios) {
       }
     } catch (e) {
     }
-    try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {
-    }
   }
   return DEFAULT_BASE_URL;
 }
-function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, maxAttemptsPerMirror = 2) {
+function raceMirrors(candidateBases, pathPart, axios, commonHeaders, maxAttemptsPerMirror = 3) {
   return new Promise((resolve) => {
     let resolved = false;
     let pending = candidateBases.length;
@@ -425,11 +422,7 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
       return;
     }
     const attemptMirror = (curBase, attempt) => {
-      if (resolved || signal?.aborted) {
-        pending--;
-        if (pending === 0 && !resolved) resolve(null);
-        return;
-      }
+      if (resolved) return;
       const targetUrl = `${curBase}${pathPart}`;
       axios.get(targetUrl, {
         headers: {
@@ -438,15 +431,14 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
           Referer: `${curBase}/`,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         },
-        signal,
         timeout: 4500,
         maxRedirects: 5
       }).then((res) => {
         if (resolved) return;
         const html = typeof res.data === "string" ? res.data : "";
-        if (html.includes("html5player.setVideo")) {
+        if (html.includes("html5player") || html.length > 500) {
           resolved = true;
-          const finalUrl = res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
+          const finalUrl = res.request?.res?.responseUrl || targetUrl;
           const hostMatch = finalUrl.match(/^https?:\/\/[^\/]+/);
           resolve({
             html,
@@ -460,7 +452,7 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
       }).catch((err) => {
         if (resolved) return;
         const status = err?.response?.status;
-        if (!signal?.aborted && !status && attempt < maxAttemptsPerMirror) {
+        if (!status && attempt < maxAttemptsPerMirror) {
           setTimeout(() => attemptMirror(curBase, attempt + 1), 100);
           return;
         }
@@ -471,147 +463,6 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
     for (const curBase of candidateBases) {
       attemptMirror(curBase, 1);
     }
-  });
-}
-function decodeHtmlEntities(input) {
-  const named = {
-    amp: "&",
-    lt: "<",
-    gt: ">",
-    quot: '"',
-    apos: "'",
-    nbsp: " ",
-    iexcl: "\xA1",
-    cent: "\xA2",
-    pound: "\xA3",
-    copy: "\xA9",
-    laquo: "\xAB",
-    reg: "\xAE",
-    deg: "\xB0",
-    plusmn: "\xB1",
-    acute: "\xB4",
-    micro: "\xB5",
-    middot: "\xB7",
-    raquo: "\xBB",
-    frac14: "\xBC",
-    frac12: "\xBD",
-    frac34: "\xBE",
-    iquest: "\xBF",
-    times: "\xD7",
-    divide: "\xF7",
-    Agrave: "\xC0",
-    Aacute: "\xC1",
-    Acirc: "\xC2",
-    Atilde: "\xC3",
-    Auml: "\xC4",
-    Aring: "\xC5",
-    AElig: "\xC6",
-    Ccedil: "\xC7",
-    Egrave: "\xC8",
-    Eacute: "\xC9",
-    Ecirc: "\xCA",
-    Euml: "\xCB",
-    Igrave: "\xCC",
-    Iacute: "\xCD",
-    Icirc: "\xCE",
-    Iuml: "\xCF",
-    ETH: "\xD0",
-    Ntilde: "\xD1",
-    Ograve: "\xD2",
-    Oacute: "\xD3",
-    Ocirc: "\xD4",
-    Otilde: "\xD5",
-    Ouml: "\xD6",
-    Oslash: "\xD8",
-    Ugrave: "\xD9",
-    Uacute: "\xDA",
-    Ucirc: "\xDB",
-    Uuml: "\xDC",
-    Yacute: "\xDD",
-    THORN: "\xDE",
-    szlig: "\xDF",
-    agrave: "\xE0",
-    aacute: "\xE1",
-    acirc: "\xE2",
-    atilde: "\xE3",
-    auml: "\xE4",
-    aring: "\xE5",
-    aelig: "\xE6",
-    ccedil: "\xE7",
-    egrave: "\xE8",
-    eacute: "\xE9",
-    ecirc: "\xEA",
-    euml: "\xEB",
-    igrave: "\xEC",
-    iacute: "\xED",
-    icirc: "\xEE",
-    iuml: "\xEF",
-    eth: "\xF0",
-    ntilde: "\xF1",
-    ograve: "\xF2",
-    oacute: "\xF3",
-    ocirc: "\xF4",
-    otilde: "\xF5",
-    ouml: "\xF6",
-    oslash: "\xF8",
-    ugrave: "\xF9",
-    uacute: "\xFA",
-    ucirc: "\xFB",
-    uuml: "\xFC",
-    yacute: "\xFD",
-    thorn: "\xFE",
-    yuml: "\xFF",
-    OElig: "\u0152",
-    oelig: "\u0153",
-    Scaron: "\u0160",
-    scaron: "\u0161",
-    Yuml: "\u0178",
-    ensp: " ",
-    emsp: " ",
-    thinsp: " ",
-    ndash: "\u2013",
-    mdash: "\u2014",
-    lsquo: "\u2018",
-    rsquo: "\u2019",
-    sbquo: "\u201A",
-    ldquo: "\u201C",
-    rdquo: "\u201D",
-    bdquo: "\u201E",
-    hellip: "\u2026",
-    bull: "\u2022",
-    prime: "\u2032",
-    Prime: "\u2033",
-    euro: "\u20AC",
-    trade: "\u2122",
-    hearts: "\u2665",
-    larr: "\u2190",
-    uarr: "\u2191",
-    rarr: "\u2192",
-    darr: "\u2193",
-    harr: "\u2194",
-    ordf: "\xAA",
-    ordm: "\xBA",
-    sect: "\xA7",
-    para: "\xB6",
-    sup1: "\xB9",
-    sup2: "\xB2",
-    sup3: "\xB3",
-    spades: "\u2660",
-    clubs: "\u2663",
-    diams: "\u2666",
-    starf: "\u2605"
-  };
-  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, (full, ent) => {
-    if (ent[0] === "#") {
-      const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-      if (!Number.isFinite(code) || code <= 0 || code > 1114111) return full;
-      try {
-        return typeof String.fromCodePoint === "function" ? String.fromCodePoint(code) : code <= 65535 ? String.fromCharCode(code) : full;
-      } catch (e) {
-        return full;
-      }
-    }
-    return named[ent] ?? named[ent.toLowerCase()] ?? full;
   });
 }
 function parseDurationSeconds(text) {
@@ -625,12 +476,11 @@ function parseDurationSeconds(text) {
   if (sMatch) sec += parseInt(sMatch[1], 10);
   return sec;
 }
-var getMeta = async function(params) {
-  const { link, signal, providerContext } = params || {};
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
-  if (!axios || !cheerio || !link) {
-    return { title: "XVideos Video", type: "movie", linkList: [] };
-  }
+var getMeta = async function({
+  link,
+  providerContext
+}) {
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
   const baseUrl = await getBase(kvStore, axios);
   let pathPart = link || "";
   if (pathPart.startsWith("http")) {
@@ -652,9 +502,9 @@ var getMeta = async function(params) {
   ].filter((b, idx, arr) => b && arr.indexOf(b) === idx);
   let effectiveUrl = `${baseUrl}${pathPart}`;
   try {
-    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
+    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
     if (!winner) {
-      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
+      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
     }
     if (!winner) {
       throw new Error("No HTML returned from any XVideos mirror");
@@ -663,17 +513,15 @@ var getMeta = async function(params) {
     effectiveUrl = winner.effectiveUrl;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {
-        });
+        kvStore.set("xvideos_learnedDomain", workingBase);
       } catch (e) {
       }
     }
     const $ = cheerio.load(html);
     const playerTitleMatch = html.match(
-      /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
+      /html5player\.setVideoTitle\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
-    const decodedPlayerTitle = playerTitleMatch ? decodeHtmlEntities(playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")).trim() : null;
-    const title = decodedPlayerTitle || $("h2.page-title, .page-title, title").first().text().replace(/- XVIDEOS\.COM/i, "").trim() || "Video";
+    const title = (playerTitleMatch ? playerTitleMatch[1] : null) || $("h2.page-title, .page-title, title").first().text().replace(/- XVIDEOS\.COM/i, "").trim() || "Video";
     const playerThumbMatch = html.match(
       /html5player\.setThumbUrl\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
@@ -683,8 +531,7 @@ var getMeta = async function(params) {
     const ogImage = $('meta[property="og:image"]').attr("content") || "";
     const thumb169 = playerThumb169Match ? playerThumb169Match[1] : "";
     const thumbStd = playerThumbMatch ? playerThumbMatch[1] : "";
-    const rawImage = (thumb169 && !/\.avif(?:$|[?#])/i.test(thumb169) ? thumb169 : "") || (ogImage && !/\.avif(?:$|[?#])/i.test(ogImage) ? ogImage : "") || thumbStd || thumb169 || ogImage || "";
-    const image = rawImage.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
+    const image = (thumb169 && !thumb169.endsWith(".avif") ? thumb169 : "") || (ogImage && !ogImage.endsWith(".avif") ? ogImage : "") || thumbStd || thumb169 || ogImage || "";
     const tags = [];
     $('.video-tags-list a[href^="/tags/"]').each((_, el) => {
       const tagText = $(el).text().trim();
@@ -696,29 +543,14 @@ var getMeta = async function(params) {
     $(
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_, el) => {
-      const $el = $(el);
-      let rawName = "";
-      try {
-        if (typeof $el.clone === "function") {
-          const cloned = $el.clone();
-          const rm = cloned.find(".count, .user-subscribe");
-          if (rm && typeof rm.remove === "function") rm.remove();
-          rawName = String(cloned.text() || "");
-        } else {
-          rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
-        }
-      } catch (eCast) {
-        rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
-      }
-      const name = rawName.trim().replace(/\s*\d+[kM]?$/, "");
+      const name = $(el).clone().find(".count, .user-subscribe").remove().end().text().trim().replace(/\s*\d+[kM]?$/, "");
       if (name && !cast.includes(name)) {
         cast.push(name);
       }
     });
     const duration = $(".duration, .video-duration").first().text().trim();
     const durationSec = parseDurationSeconds(duration);
-    const hdMarkText = $(".video-hd-mark").first().text().trim().toLowerCase();
-    const quality = hdMarkText ? hdMarkText.toUpperCase() : html.includes("setVideoUrlHigh") ? "HD" : "SD";
+    const quality = html.includes("setVideoUrlHigh") || html.includes("1080p") ? "1080p" : "720p";
     const ratingMatch = $(".rating-good-perc").first().text().trim().match(/(\d+)/);
     const ratingVal = ratingMatch ? (parseInt(ratingMatch[1], 10) / 10).toFixed(1) : "8.2";
     const ratingStr = `${ratingVal}/10`;
@@ -743,8 +575,7 @@ var getMeta = async function(params) {
             baseUrl: workingBase,
             site: "xvideos",
             baseTitle: parsed.base,
-            commonHeaders,
-            signal
+            commonHeaders
           }),
           new Promise((resolve) => setTimeout(() => resolve([]), 1500))
         ]);

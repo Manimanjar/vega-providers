@@ -13,7 +13,7 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -30,6 +30,12 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
 
   if (kvStore && typeof kvStore.get === "function") {
     try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {}
+    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached =
@@ -37,12 +43,6 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
         if (cached && cached.url && cached.expiresAt > now) {
           return String(cached.url).replace(/\/+$/, "");
         }
-      }
-    } catch (e) {}
-    try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
   }
@@ -55,8 +55,7 @@ function raceMirrors(
   pathPart: string,
   axios: any,
   commonHeaders: any,
-  signal?: AbortSignal,
-  maxAttemptsPerMirror = 2
+  maxAttemptsPerMirror = 3
 ): Promise<{ html: string; workingBase: string; effectiveUrl: string } | null> {
   return new Promise((resolve) => {
     let resolved = false;
@@ -67,11 +66,7 @@ function raceMirrors(
     }
 
     const attemptMirror = (curBase: string, attempt: number) => {
-      if (resolved || signal?.aborted) {
-        pending--;
-        if (pending === 0 && !resolved) resolve(null);
-        return;
-      }
+      if (resolved) return;
       const targetUrl = `${curBase}${pathPart}`;
       axios
         .get(targetUrl, {
@@ -83,17 +78,15 @@ function raceMirrors(
             Accept:
               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           },
-          signal,
           timeout: 4500,
           maxRedirects: 5,
         })
         .then((res: any) => {
           if (resolved) return;
           const html = typeof res.data === "string" ? res.data : "";
-          if (html.includes("html5player.setVideo")) {
+          if (html.includes("html5player") || html.length > 500) {
             resolved = true;
-            const finalUrl =
-              res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
+            const finalUrl = res.request?.res?.responseUrl || targetUrl;
             const hostMatch = finalUrl.match(/^https?:\/\/[^\/]+/);
             resolve({
               html,
@@ -108,7 +101,7 @@ function raceMirrors(
         .catch((err: any) => {
           if (resolved) return;
           const status = err?.response?.status;
-          if (!signal?.aborted && !status && attempt < maxAttemptsPerMirror) {
+          if (!status && attempt < maxAttemptsPerMirror) {
             setTimeout(() => attemptMirror(curBase, attempt + 1), 100);
             return;
           }
@@ -120,53 +113,6 @@ function raceMirrors(
     for (const curBase of candidateBases) {
       attemptMirror(curBase, 1);
     }
-  });
-}
-
-function decodeHtmlEntities(input: string): string {
-  const named: Record<string, string> = {
-    amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
-    iexcl: "\u00a1", cent: "\u00a2", pound: "\u00a3", copy: "\u00a9",
-    laquo: "\u00ab", reg: "\u00ae", deg: "\u00b0", plusmn: "\u00b1",
-    acute: "\u00b4", micro: "\u00b5", middot: "\u00b7", raquo: "\u00bb",
-    frac14: "\u00bc", frac12: "\u00bd", frac34: "\u00be", iquest: "\u00bf",
-    times: "\u00d7", divide: "\u00f7",
-    Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2", Atilde: "\u00c3", Auml: "\u00c4", Aring: "\u00c5", AElig: "\u00c6",
-    Ccedil: "\u00c7",
-    Egrave: "\u00c8", Eacute: "\u00c9", Ecirc: "\u00ca", Euml: "\u00cb",
-    Igrave: "\u00cc", Iacute: "\u00cd", Icirc: "\u00ce", Iuml: "\u00cf",
-    ETH: "\u00d0", Ntilde: "\u00d1",
-    Ograve: "\u00d2", Oacute: "\u00d3", Ocirc: "\u00d4", Otilde: "\u00d5", Ouml: "\u00d6", Oslash: "\u00d8",
-    Ugrave: "\u00d9", Uacute: "\u00da", Ucirc: "\u00db", Uuml: "\u00dc",
-    Yacute: "\u00dd", THORN: "\u00de", szlig: "\u00df",
-    agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3", auml: "\u00e4", aring: "\u00e5", aelig: "\u00e6",
-    ccedil: "\u00e7",
-    egrave: "\u00e8", eacute: "\u00e9", ecirc: "\u00ea", euml: "\u00eb",
-    igrave: "\u00ec", iacute: "\u00ed", icirc: "\u00ee", iuml: "\u00ef",
-    eth: "\u00f0", ntilde: "\u00f1",
-    ograve: "\u00f2", oacute: "\u00f3", ocirc: "\u00f4", otilde: "\u00f5", ouml: "\u00f6", oslash: "\u00f8",
-    ugrave: "\u00f9", uacute: "\u00fa", ucirc: "\u00fb", uuml: "\u00fc",
-    yacute: "\u00fd", thorn: "\u00fe", yuml: "\u00ff",
-    OElig: "\u0152", oelig: "\u0153", Scaron: "\u0160", scaron: "\u0161", Yuml: "\u0178",
-    ensp: " ", emsp: " ", thinsp: " ",
-    ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019", sbquo: "\u201a",
-    ldquo: "\u201c", rdquo: "\u201d", bdquo: "\u201e", hellip: "\u2026",
-    bull: "\u2022", prime: "\u2032", Prime: "\u2033", euro: "\u20ac", trade: "\u2122",
-    hearts: "\u2665", larr: "\u2190", uarr: "\u2191", rarr: "\u2192", darr: "\u2193", harr: "\u2194", ordf: "\u00aa", ordm: "\u00ba", sect: "\u00a7", para: "\u00b6", sup1: "\u00b9", sup2: "\u00b2", sup3: "\u00b3", spades: "\u2660", clubs: "\u2663", diams: "\u2666", starf: "\u2605",
-  };
-  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, (full, ent) => {
-    if (ent[0] === "#") {
-      const code = ent[1] === "x" || ent[1] === "X"
-        ? parseInt(ent.slice(2), 16)
-        : parseInt(ent.slice(1), 10);
-      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return full;
-      try {
-        return typeof String.fromCodePoint === "function"
-          ? String.fromCodePoint(code)
-          : (code <= 0xffff ? String.fromCharCode(code) : full);
-      } catch (e) { return full; }
-    }
-    return named[ent] ?? named[ent.toLowerCase()] ?? full;
   });
 }
 
@@ -182,16 +128,14 @@ function parseDurationSeconds(text: string): number {
   return sec;
 }
 
-export const getMeta = async function (params: {
+export const getMeta = async function ({
+  link,
+  providerContext,
+}: {
   link: string;
-  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { link, signal, providerContext } = params || ({} as any);
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
-  if (!axios || !cheerio || !link) {
-    return { title: "XVideos Video", type: "movie", linkList: [] };
-  }
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
   const baseUrl = await getBase(kvStore, axios);
 
   let pathPart = link || "";
@@ -216,10 +160,10 @@ export const getMeta = async function (params: {
   let effectiveUrl = `${baseUrl}${pathPart}`;
 
   try {
-    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
+    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
     if (!winner) {
       // One fast retry wave if all mirrors had a transient blip
-      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
+      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
     }
     if (!winner) {
       throw new Error("No HTML returned from any XVideos mirror");
@@ -229,20 +173,17 @@ export const getMeta = async function (params: {
     effectiveUrl = winner.effectiveUrl;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {});
+        kvStore.set("xvideos_learnedDomain", workingBase);
       } catch (e) {}
     }
 
     const $ = cheerio.load(html);
 
     const playerTitleMatch = html.match(
-      /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
+      /html5player\.setVideoTitle\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
-    const decodedPlayerTitle = playerTitleMatch
-      ? decodeHtmlEntities(playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")).trim()
-      : null;
     const title =
-      decodedPlayerTitle ||
+      (playerTitleMatch ? playerTitleMatch[1] : null) ||
       $("h2.page-title, .page-title, title")
         .first()
         .text()
@@ -261,14 +202,13 @@ export const getMeta = async function (params: {
     const thumb169 = playerThumb169Match ? playerThumb169Match[1] : "";
     const thumbStd = playerThumbMatch ? playerThumbMatch[1] : "";
 
-    const rawImage =
-      (thumb169 && !/\.avif(?:$|[?#])/i.test(thumb169) ? thumb169 : "") ||
-      (ogImage && !/\.avif(?:$|[?#])/i.test(ogImage) ? ogImage : "") ||
+    const image =
+      (thumb169 && !thumb169.endsWith(".avif") ? thumb169 : "") ||
+      (ogImage && !ogImage.endsWith(".avif") ? ogImage : "") ||
       thumbStd ||
       thumb169 ||
       ogImage ||
       "";
-    const image = rawImage.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
 
     const tags: string[] = [];
     $('.video-tags-list a[href^="/tags/"]').each((_: any, el: any) => {
@@ -282,21 +222,12 @@ export const getMeta = async function (params: {
     $(
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_: any, el: any) => {
-      const $el = $(el);
-      let rawName = "";
-      try {
-        if (typeof $el.clone === "function") {
-          const cloned = $el.clone();
-          const rm = cloned.find(".count, .user-subscribe");
-          if (rm && typeof rm.remove === "function") rm.remove();
-          rawName = String(cloned.text() || "");
-        } else {
-          rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
-        }
-      } catch (eCast) {
-        rawName = String($el.text() || "").replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "");
-      }
-      const name = rawName
+      const name = $(el)
+        .clone()
+        .find(".count, .user-subscribe")
+        .remove()
+        .end()
+        .text()
         .trim()
         .replace(/\s*\d+[kM]?$/, "");
       if (name && !cast.includes(name)) {
@@ -306,12 +237,10 @@ export const getMeta = async function (params: {
 
     const duration = $(".duration, .video-duration").first().text().trim();
     const durationSec = parseDurationSeconds(duration);
-    const hdMarkText = $(".video-hd-mark").first().text().trim().toLowerCase();
-    const quality = hdMarkText
-      ? hdMarkText.toUpperCase()
-      : html.includes("setVideoUrlHigh")
-      ? "HD"
-      : "SD";
+    const quality =
+      html.includes("setVideoUrlHigh") || html.includes("1080p")
+        ? "1080p"
+        : "720p";
 
     const ratingMatch = $(".rating-good-perc").first().text().trim().match(/(\d+)/);
     const ratingVal = ratingMatch ? (parseInt(ratingMatch[1], 10) / 10).toFixed(1) : "8.2";
@@ -340,7 +269,6 @@ export const getMeta = async function (params: {
             site: "xvideos",
             baseTitle: parsed.base,
             commonHeaders: commonHeaders,
-            signal: signal,
           }),
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
         ]);
