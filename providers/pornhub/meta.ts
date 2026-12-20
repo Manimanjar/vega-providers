@@ -155,36 +155,67 @@ function normalizePageUrl(rawLink: string, baseUrl: string): string {
   return `${baseUrl.replace(/\/+$/, "")}${s.startsWith("/") ? "" : "/"}${s}`;
 }
 
+function hasGoodMetaThumb(video: any): boolean {
+  if (!video) return false;
+  const list = [video.default_thumb, video.thumb];
+  if (Array.isArray(video.thumbs)) {
+    for (const t of video.thumbs) if (t && t.src) list.push(t.src);
+  }
+  for (const c of list) {
+    if (c && typeof c === "string") {
+      const up = upgradePornhubImageUrl(c);
+      if (
+        up &&
+        (up.includes("ei.phncdn.com") ||
+          up.includes("pix-egi.phncdn.com") ||
+          (up.includes("pix-fl.phncdn.com") && up.includes("hdnea=")))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 async function fetchVideoById(
   viewkey: string,
   axios: any,
   candidateBases: string[],
   signal?: AbortSignal
 ): Promise<any | null> {
+  const thumbSizes = ["large_hd", "large", "medium", "large_hd"];
+  let fallbackVideo: any = null;
   for (const base of candidateBases) {
-    if (signal && signal.aborted) return null;
-    try {
-      const apiUrl = `${base}/webmasters/video_by_id?id=${encodeURIComponent(viewkey)}&thumbsize=large_hd`;
-      const res = await axios.get(apiUrl, {
-        headers: {
-          Accept: "application/json",
-          "User-Agent": "Mozilla/5.0",
-        },
-        signal,
-        timeout: 4500,
-      });
-      let data = res && res.data;
-      if (typeof data === "string") {
-        try { data = JSON.parse(data); } catch (e) { data = null; }
+    for (const ts of thumbSizes) {
+      if (signal && signal.aborted) return fallbackVideo;
+      try {
+        const apiUrl = `${base}/webmasters/video_by_id?id=${encodeURIComponent(viewkey)}&thumbsize=${ts}`;
+        const res = await axios.get(apiUrl, {
+          headers: {
+            Accept: "application/json",
+            "User-Agent": "Mozilla/5.0",
+          },
+          signal,
+          timeout: 4500,
+        });
+        let data = res && res.data;
+        if (typeof data === "string") {
+          try { data = JSON.parse(data); } catch (e) { data = null; }
+        }
+        if (data && data.video) {
+          if (hasGoodMetaThumb(data.video)) return data.video;
+          if (!fallbackVideo) fallbackVideo = data.video;
+        }
+      } catch (e: any) {
+        if (signal && signal.aborted) return fallbackVideo;
+        const status = e && e.response && e.response.status;
+        if (status === 404 || status === 410) return null;
+        break;
       }
-      if (data && data.video) return data.video;
-    } catch (e: any) {
-      if (signal && signal.aborted) return null;
-      const status = e && e.response && e.response.status;
-      if (status === 404 || status === 410) return null;
     }
+    if (fallbackVideo && hasGoodMetaThumb(fallbackVideo)) return fallbackVideo;
   }
-  return null;
+  return fallbackVideo;
 }
 
 export const getMeta = async function (params: {
