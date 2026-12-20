@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.9
+// @vega-version 2.4.10
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1584,14 +1584,8 @@ async function searchApi(query, page, opts) {
         var res = await axios.get(apiUrl, {
           timeout: 5500,
           headers: Object.assign({}, commonHeaders || {}, {
-            Accept: "application/json, text/plain, */*",
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Sec-CH-UA": '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
-            "Sec-CH-UA-Mobile": "?0",
-            "Sec-CH-UA-Platform": '"Windows"',
-            Referer: curBase + "/",
-            Cookie: "platform=pc; bs=0"
+            Accept: "application/json",
+            "User-Agent": "Mozilla/5.0"
           }),
           signal,
           maxRedirects: 5
@@ -1695,10 +1689,8 @@ async function searchApi(query, page, opts) {
             var fixUrl = fixBase + "/webmasters/video_by_id?id=" + encodeURIComponent(item.viewkey) + "&thumbsize=large_hd";
             var fixRes = await axios.get(fixUrl, {
               headers: {
-                Accept: "application/json, text/plain, */*",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                Referer: fixBase + "/",
-                Cookie: "platform=pc; bs=0"
+                Accept: "application/json",
+                "User-Agent": "Mozilla/5.0"
               },
               signal,
               timeout: 4e3
