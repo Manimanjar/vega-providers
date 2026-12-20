@@ -1,18 +1,92 @@
 import { Info, ProviderContext } from "../types";
 import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
 
-const URLS_ENDPOINT =
-  "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 const DEFAULT_BASE_URL = "https://rule34video.com";
+const HTTP_ORIGIN_RE = /^https?:\/\//i;
 let memoryCache = { data: null as any, expiresAt: 0 };
 
-async function getBase(kvStore: any, axios: any): Promise<string> {
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
+  ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019",
+  ldquo: "\u201c", rdquo: "\u201d", hellip: "\u2026", copy: "\u00a9",
+  reg: "\u00ae", trade: "\u2122", times: "\u00d7", divide: "\u00f7",
+  deg: "\u00b0", middot: "\u00b7", bull: "\u2022", iexcl: "\u00a1",
+  iquest: "\u00bf", cent: "\u00a2", pound: "\u00a3", yen: "\u00a5",
+  euro: "\u20ac", laquo: "\u00ab", raquo: "\u00bb",
+  larr: "\u2190", uarr: "\u2191", rarr: "\u2192", darr: "\u2193",
+  harr: "\u2194", hearts: "\u2665", spades: "\u2660", clubs: "\u2663",
+  diams: "\u2666",
+  Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2", Atilde: "\u00c3",
+  Auml: "\u00c4", Aring: "\u00c5", AElig: "\u00c6", Ccedil: "\u00c7",
+  Egrave: "\u00c8", Eacute: "\u00c9", Ecirc: "\u00ca", Euml: "\u00cb",
+  Igrave: "\u00cc", Iacute: "\u00cd", Icirc: "\u00ce", Iuml: "\u00cf",
+  ETH: "\u00d0", Ntilde: "\u00d1", Ograve: "\u00d2", Oacute: "\u00d3",
+  Ocirc: "\u00d4", Otilde: "\u00d5", Ouml: "\u00d6", Oslash: "\u00d8",
+  Ugrave: "\u00d9", Uacute: "\u00da", Ucirc: "\u00db", Uuml: "\u00dc",
+  Yacute: "\u00dd", THORN: "\u00de", szlig: "\u00df",
+  agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3",
+  auml: "\u00e4", aring: "\u00e5", aelig: "\u00e6", ccedil: "\u00e7",
+  egrave: "\u00e8", eacute: "\u00e9", ecirc: "\u00ea", euml: "\u00eb",
+  igrave: "\u00ec", iacute: "\u00ed", icirc: "\u00ee", iuml: "\u00ef",
+  eth: "\u00f0", ntilde: "\u00f1", ograve: "\u00f2", oacute: "\u00f3",
+  ocirc: "\u00f4", otilde: "\u00f5", ouml: "\u00f6", oslash: "\u00f8",
+  ugrave: "\u00f9", uacute: "\u00fa", ucirc: "\u00fb", uuml: "\u00fc",
+  yacute: "\u00fd", thorn: "\u00fe", yuml: "\u00ff",
+};
+
+function decodeHtmlEntities(input: any): string {
+  let s = String(input == null ? "" : input);
+  if (s.indexOf("&") === -1) return s;
+  for (let pass = 0; pass < 2; pass++) {
+    const next = s.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+      if (ent.charAt(0) === "#") {
+        const cp =
+          ent.charAt(1) === "x" || ent.charAt(1) === "X"
+            ? parseInt(ent.slice(2), 16)
+            : parseInt(ent.slice(1), 10);
+        if (!isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch (e) {
+            return full;
+          }
+        }
+        return full;
+      }
+      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent)
+        ? NAMED_ENTITIES[ent]
+        : full;
+    });
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+function normalizeUrl(raw: string, baseUrl: string): string {
+  const s = decodeHtmlEntities(raw).trim().replace(/\\\//g, "/");
+  if (!s || s === "#" || /^javascript:/i.test(s) || /^data:/i.test(s)) return "";
+  if (HTTP_ORIGIN_RE.test(s)) return s;
+  if (s.startsWith("//")) return "https:" + s;
+  return `${baseUrl.replace(/\/+$/, "")}${s.startsWith("/") ? "" : "/"}${s}`;
+}
+
+function upgradeImage(raw: string, baseUrl: string): string {
+  const u = normalizeUrl(raw, baseUrl);
+  if (!u) return "";
+  if (u.includes("/contents/videos_screenshots/")) {
+    return u.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg");
+  }
+  return u;
+}
+
+async function getBase(kvStore: any): Promise<string> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string" && custom.trim().length > 0) {
+      if (custom && typeof custom === "string") {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -22,8 +96,8 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
   const now = Date.now();
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["rule34video"];
-    if (cachedEntry && cachedEntry.url) {
-      return cachedEntry.url.replace(/\/+$/, "");
+    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
+      return String(cachedEntry.url).trim().replace(/\/+$/, "");
     }
   }
 
@@ -32,20 +106,58 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
       const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && cached.expiresAt > now) {
-          return String(cached.url).replace(/\/+$/, "");
+        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
+          return String(cached.url).trim().replace(/\/+$/, "");
         }
       }
     } catch (e) {}
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
+      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
+        return learned.trim().replace(/\/+$/, "");
       }
     } catch (e) {}
   }
 
   return DEFAULT_BASE_URL;
+}
+
+function updateLearnedDomain(res: any, baseUrl: string, kvStore: any): void {
+  try {
+    const finalUrl =
+      (res && res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
+      (res && res.config && res.config.url);
+    if (finalUrl && typeof finalUrl === "string" && HTTP_ORIGIN_RE.test(finalUrl)) {
+      const origin = new URL(finalUrl).origin;
+      if (origin && HTTP_ORIGIN_RE.test(origin) && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
+        Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(() => {});
+      }
+    }
+  } catch (e) {}
+}
+
+function detectQualityFromPlayer(html: string, $: any): string {
+  const candidates: string[] = [];
+  for (const m of html.matchAll(/(video_(?:alt_)?url\d*_text):\s*['"]([^'"]+)['"]/g)) {
+    candidates.push(String(m[2] || "").toLowerCase());
+  }
+  for (const m of html.matchAll(/(video_(?:alt_)?url\d*):\s*['"](https?:\/\/[^'"]+)['"]/g)) {
+    candidates.push(String(m[2] || "").toLowerCase());
+  }
+  $("a.tag_item_download, a[href*='download=true']").each((_: any, el: any) => {
+    const href = String($(el).attr("href") || "").toLowerCase();
+    const txt = String($(el).text() || "").toLowerCase();
+    candidates.push(txt, href);
+  });
+  let best = 0;
+  for (const c of candidates) {
+    if (c.includes("2160") || /\b4k\b/.test(c) || c.includes("_4k")) best = Math.max(best, 2160);
+    else if (c.includes("1080")) best = Math.max(best, 1080);
+    else if (c.includes("720")) best = Math.max(best, 720);
+    else if (c.includes("480")) best = Math.max(best, 480);
+    else if (c.includes("360")) best = Math.max(best, 360);
+  }
+  return best > 0 ? best + "p" : "720p";
 }
 
 const R34_ALBUMS_KV_KEY = "r34_albums";
@@ -72,36 +184,35 @@ async function getStoredAlbum(kvStore: any, url: string, rawLink: string): Promi
   return null;
 }
 
-export const getMeta = async function ({
-  link,
-  signal,
-  providerContext,
-}: {
+export const getMeta = async function (params: {
   link: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
+  const { link, signal, providerContext } = params || ({} as any);
   const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
   if (!axios || !cheerio || !link) {
     return { title: "Rule34Video", type: "movie", linkList: [] };
   }
-  const baseUrl = await getBase(kvStore, axios);
-  const url = link.startsWith("http")
-    ? link
-    : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+  const baseUrl = await getBase(kvStore);
+  const url = normalizeUrl(link, baseUrl);
+  if (!url) {
+    return { title: "Rule34Video", type: "movie", linkList: [] };
+  }
 
   const storedAlbum = await getStoredAlbum(kvStore, url, link);
   if (storedAlbum) {
-    const label =
+    const label = decodeHtmlEntities(
       storedAlbum.label ||
-      (storedAlbum.albumType === "compilation"
-        ? "Compilation"
-        : storedAlbum.albumType === "collection"
-        ? "Collection"
-        : "Videos");
-    const firstImage = storedAlbum.image || `${baseUrl}/apple-touch-icon.png`;
+        (storedAlbum.albumType === "compilation"
+          ? "Compilation"
+          : storedAlbum.albumType === "collection"
+          ? "Collection"
+          : "Videos")
+    );
+    const firstImage = upgradeImage(storedAlbum.image || "", baseUrl) || `${baseUrl}/apple-touch-icon.png`;
     return {
-      title: storedAlbum.title || label,
+      title: decodeHtmlEntities(storedAlbum.title || label),
       synopsis: `${label} album — ${storedAlbum.items.length} videos.`,
       image: firstImage,
       poster: firstImage,
@@ -109,12 +220,13 @@ export const getMeta = async function ({
       type: "series",
       tags: [],
       rating: "8.5/10",
+      webUrl: url,
       linkList: [
         {
           title: label,
           directLinks: storedAlbum.items.map((item: any) => ({
-            title: item.title,
-            link: item.link,
+            title: decodeHtmlEntities(item.title),
+            link: normalizeUrl(item.link, baseUrl) || item.link,
             type: "movie",
           })),
         },
@@ -122,10 +234,14 @@ export const getMeta = async function ({
     };
   }
 
+  if (signal && signal.aborted) {
+    return { title: "Rule34Video", type: "movie", linkList: [] };
+  }
+
   try {
     const res = await axios.get(url, {
       headers: {
-        ...commonHeaders,
+        ...(commonHeaders || {}),
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Referer: baseUrl + "/",
@@ -135,44 +251,64 @@ export const getMeta = async function ({
       maxRedirects: 5,
     });
 
-    const html = res.data;
+    updateLearnedDomain(res, baseUrl, kvStore);
+
+    const html = res && typeof res.data === "string" ? res.data : "";
+    if (!html) {
+      return { title: "Rule34Video", type: "movie", linkList: [] };
+    }
     const $ = cheerio.load(html);
 
     if (url.includes("/tags/") || url.includes("/categories/")) {
       const directLinks: { title: string; link: string; type: "movie" }[] = [];
-      $(".item.thumb, [data-video-card-id]").each((_, element) => {
+      const seenIds = new Set<string>();
+      $(".item.thumb, [data-video-card-id]").each((_: any, element: any) => {
         const $el = $(element);
         const linkEl = $el.find("a.th, a[href*='/video/']").first();
         const rawHref = linkEl.attr("href") || "";
-        const rawTitle =
+        const rawTitle = decodeHtmlEntities(
           linkEl.attr("title") ||
-          $el.find("img.thumb").attr("alt") ||
-          linkEl.text().trim();
+            $el.find("img.thumb").attr("alt") ||
+            linkEl.text() ||
+            ""
+        ).trim();
 
-        if (rawHref && rawTitle) {
-          const abs = rawHref.startsWith("http")
-            ? rawHref
-            : `${baseUrl}${rawHref.startsWith("/") ? "" : "/"}${rawHref}`;
-          directLinks.push({
-            title: rawTitle,
-            link: abs,
-            type: "movie",
-          });
-        }
+        if (!rawHref || !rawTitle) return;
+        if (/^advertisement$/i.test(rawTitle) || !/\/video\/\d+/i.test(rawHref)) return;
+        const idM = rawHref.match(/\/video\/(\d+)/i);
+        const vid = idM ? idM[1] : rawHref;
+        if (seenIds.has(vid)) return;
+        seenIds.add(vid);
+
+        const abs = normalizeUrl(rawHref, baseUrl);
+        if (!abs) return;
+        directLinks.push({
+          title: rawTitle,
+          link: abs,
+          type: "movie",
+        });
       });
 
       const tagTitle =
-        $("h1").first().text().trim() ||
-        $("title").text().replace(/- Rule34Video/i, "").trim() ||
+        decodeHtmlEntities($("h1").first().text()).trim() ||
+        decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() ||
         "Tag Playlist";
 
       const rawFirst = $(".item.thumb img").first();
-      const rawFirstSrc = rawFirst.attr("data-rd-src") || rawFirst.attr("src") || "";
-      const firstImage = rawFirstSrc
-        ? (rawFirstSrc.includes("/contents/videos_screenshots/")
-            ? rawFirstSrc.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg")
-            : rawFirstSrc)
-        : `${baseUrl}/apple-touch-icon.png`;
+      const firstCandidates = [
+        rawFirst.attr("data-rd-src"),
+        rawFirst.attr("data-rd-jpg"),
+        rawFirst.attr("src"),
+      ];
+      let firstImage = "";
+      for (const c of firstCandidates) {
+        const up = upgradeImage(c || "", baseUrl);
+        if (up) {
+          firstImage = up;
+          break;
+        }
+      }
+      if (!firstImage) firstImage = `${baseUrl}/apple-touch-icon.png`;
 
       return {
         title: tagTitle,
@@ -184,55 +320,43 @@ export const getMeta = async function ({
         tags: [],
         cast: [],
         rating: "8.5/10",
+        webUrl: url,
         linkList: [
           {
             title: "Videos",
-            directLinks: directLinks.length > 0 ? directLinks : [{ title: tagTitle, link: url, type: "movie" }],
+            directLinks,
           },
         ],
       };
     }
 
     const title =
-      $("h1").first().text().trim() ||
-      $("meta[property='og:title']").attr("content") ||
-      $("title").text().replace(/- Rule34Video/i, "").trim() ||
+      decodeHtmlEntities($("h1").first().text()).trim() ||
+      decodeHtmlEntities($("meta[property='og:title']").attr("content")).trim() ||
+      decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() ||
       "Video";
 
-    // The video's own poster is the JSON-LD thumbnailUrl
-    // (contents/videos_screenshots/<bucket>/<id>/preview.jpg, where
-    // bucket = floor(id / 1000) * 1000).
-    var thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
-    var image = (thumbMatch && thumbMatch[1]) || "";
-    if (image && image.includes("/contents/videos_screenshots/")) {
-      image = image.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg");
-    }
+    const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
+    let image = upgradeImage((thumbMatch && thumbMatch[1]) || "", baseUrl);
     if (!image) {
-      var idMatch = url.match(/\/video\/(\d+)/);
+      const idMatch = url.match(/\/video\/(\d+)/);
       if (idMatch) {
-        var vid = parseInt(idMatch[1], 10);
-        var bucket = Math.floor(vid / 1000) * 1000;
-        image = baseUrl + "/contents/videos_screenshots/" + bucket + "/" + vid + "/preview.jpg";
+        const vid = parseInt(idMatch[1], 10);
+        const bucket = Math.floor(vid / 1000) * 1000;
+        image = `${baseUrl}/contents/videos_screenshots/${bucket}/${vid}/preview.jpg`;
       }
     }
 
-    const is4k = html.includes("2160p") || html.includes("4k") || html.includes("_4k");
-    const is1080p = html.includes("1080p");
-    const quality = is4k ? "2160p" : (is1080p ? "1080p" : "720p");
+    const quality = detectQualityFromPlayer(html, $);
 
-    // The video's own tags live in .vp-tags (tag_vote_chip links).
-    // The old code returned no tags at all, so the detail screen
-    // showed no tags and "No synopsis available".
     const tags: string[] = [];
-    $('.vp-tags a[href*="/tags/"]').each((_, el) => {
-      const tagText = $(el).text().trim();
+    $('.vp-tags a[href*="/tags/"]').each((_: any, el: any) => {
+      const tagText = decodeHtmlEntities($(el).text()).trim();
       if (tagText && tagText !== "Tags" && !tags.includes(tagText)) {
         tags.push(tagText);
       }
     });
 
-    // Duration is in the page's JSON-LD as ISO 8601, e.g. PT0H58M54S.
-    // (The .time elements on the page belong to related videos.)
     let duration = "";
     const durMatch = html.match(
       /"duration":\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"/i
@@ -255,26 +379,19 @@ export const getMeta = async function ({
     }
     const synopsis = synopsisParts.join(" ");
 
-    // Parts grouping: if this video is a numbered part of a series,
-    // the detail becomes the series page — the first part's thumbnail
-    // and every part listed below in order, like chapters in the
-    // comics app. A failed search, or fewer than 2 parts, falls
-    // through to the single video below — grouping can never hide a
-    // video. (Only numbered parts expand here; a named part opened
-    // directly still plays fine, and it appears in the parts list
-    // when any numbered part of its series is opened.)
-    var parsed = parsePartTitle(title);
-    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title)) {
-      var seriesParts: any[] = [];
+    const parsed = parsePartTitle(title);
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title) && !(signal && signal.aborted)) {
+      let seriesParts: any[] = [];
       try {
         seriesParts = await Promise.race([
           fetchSeriesParts({
-            axios: axios,
-            cheerio: cheerio,
-            baseUrl: baseUrl,
+            axios,
+            cheerio,
+            baseUrl,
             site: "rule34video",
             baseTitle: parsed.base,
-            commonHeaders: commonHeaders,
+            commonHeaders,
+            signal,
           }),
           new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
         ]);
@@ -282,30 +399,32 @@ export const getMeta = async function ({
         seriesParts = [];
       }
       if (seriesParts.length >= 2) {
-        var firstImage = (seriesParts[0] && seriesParts[0].image) || image;
-        var seriesSynopsisParts = [
+        const firstImage = upgradeImage((seriesParts[0] && seriesParts[0].image) || "", baseUrl) || image;
+        const seriesSynopsisParts = [
           parsed.base + " — " + seriesParts.length + " parts • " + quality + ".",
         ];
         if (tags.length > 0) {
           seriesSynopsisParts.push("Tags: " + tags.join(", ") + ".");
         }
         return {
-          title: parsed.base,
+          title: decodeHtmlEntities(parsed.base),
           synopsis: seriesSynopsisParts.join(" "),
           image: firstImage,
           poster: firstImage,
           imdbId: "",
           type: "series",
-          tags: tags,
+          tags,
           cast: [],
           rating: "8.5/10",
           webUrl: url,
           linkList: [
             {
               title: "Parts",
-              directLinks: seriesParts.map(function (p) {
-                return { title: p.title, link: p.link, type: "movie" };
-              }),
+              directLinks: seriesParts.map((p) => ({
+                title: decodeHtmlEntities(p.title),
+                link: p.link,
+                type: "movie",
+              })),
             },
           ],
         };
@@ -319,7 +438,7 @@ export const getMeta = async function ({
       poster: image,
       imdbId: "",
       type: "movie",
-      tags: tags,
+      tags,
       cast: [],
       rating: "8.5/10",
       webUrl: url,
@@ -338,7 +457,22 @@ export const getMeta = async function ({
       ],
     };
   } catch (err: any) {
+    const status = err && err.response && err.response.status;
     console.error("Rule34Video meta error:", err?.message || err);
+    if (status === 404 || status === 410) {
+      return {
+        title: "Not Found",
+        synopsis: "Video not found on Rule34Video.",
+        image: "",
+        poster: "",
+        imdbId: "",
+        type: "movie",
+        tags: [],
+        cast: [],
+        rating: "0/10",
+        linkList: [],
+      };
+    }
     return {
       title: "Rule34Video",
       synopsis: "Watch video on Rule34Video.",
