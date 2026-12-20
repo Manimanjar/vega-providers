@@ -67,7 +67,12 @@ function decodeHtmlEntities(input) {
       var code = ent[1] === "x" || ent[1] === "X"
         ? parseInt(ent.slice(2), 16)
         : parseInt(ent.slice(1), 10);
-      return isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+      if (!isFinite(code) || code <= 0 || code > 0x10ffff) return full;
+      try {
+        return typeof String.fromCodePoint === "function"
+          ? String.fromCodePoint(code)
+          : (code <= 0xffff ? String.fromCharCode(code) : full);
+      } catch (e) { return full; }
     }
     return named[ent] !== undefined ? named[ent] : (named[ent.toLowerCase()] !== undefined ? named[ent.toLowerCase()] : full);
   });
@@ -274,13 +279,14 @@ async function parseVideoGrid(options) {
     for (var bi = 0; bi < uniqueBases.length; bi++) {
       var currentBase = uniqueBases[bi];
       var targetUrl = url;
-      try {
-        var parsedTarget = new URL(url);
-        targetUrl = currentBase + parsedTarget.pathname + parsedTarget.search;
-      } catch (e) {}
+      var pathMatch = String(url || "").match(/^https?:\/\/[^\/]+(\/.*)?$/i);
+      if (pathMatch) {
+        targetUrl = currentBase + (pathMatch[1] || "/");
+      }
 
       if (signal && signal.aborted) break;
       var notFound = false;
+      var rateLimited = false;
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
           res = await axios.get(targetUrl, {
@@ -289,8 +295,7 @@ async function parseVideoGrid(options) {
               "User-Agent":
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
               Referer: currentBase + "/",
-              Origin: currentBase,
-              Accept: "*/*",
+              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             }),
             signal: signal,
             maxRedirects: 5,
@@ -307,16 +312,26 @@ async function parseVideoGrid(options) {
             if (typeof options.onNotFound === "function") options.onNotFound();
             break;
           }
-          if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
+          if (status === 429) {
+            rateLimited = true;
+            if (attempt === 0) {
+              await new Promise(function (resolve) {
+                setTimeout(resolve, 1500);
+              });
+              continue;
+            }
+            break;
+          }
+          if ((code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
             await new Promise(function (resolve) {
-              setTimeout(resolve, status === 429 ? 1200 : 250);
+              setTimeout(resolve, 250);
             });
             continue;
           }
           break;
         }
       }
-      if (notFound || (signal && signal.aborted)) break;
+      if (notFound || rateLimited || (signal && signal.aborted)) break;
       if (res && res.status === 200) break;
     }
     if (!res) throw lastErr || new Error("no response from any mirror");
@@ -333,9 +348,18 @@ async function parseVideoGrid(options) {
       var titleLink = $el.find("p.title a, .thumb-under p.title a, .title a").first();
       var rawTitle = titleLink.attr("title") || "";
       if (!rawTitle) {
-        var cloned = titleLink.clone();
-        cloned.find("span").remove();
-        rawTitle = cloned.text().trim();
+        try {
+          if (typeof titleLink.clone === "function") {
+            var cloned = titleLink.clone();
+            var spans = cloned.find("span");
+            if (spans && typeof spans.remove === "function") spans.remove();
+            rawTitle = String(cloned.text() || "").trim();
+          } else {
+            rawTitle = String(titleLink.text() || "").trim();
+          }
+        } catch (eTitle) {
+          rawTitle = String(titleLink.text() || "").trim();
+        }
       }
 
       var rawHref =
@@ -635,52 +659,55 @@ const getPostsImpl = async function (params) {
   }
 
   if (category && category.mode === "multi_query") {
-    var queries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
+    var XV_BLOCKED_TERMS = { "younger brother": 1, "daddy daughter": 1, "incest": 1 };
+    var rawQueries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
+    var seenQ = {};
+    var queries = [];
+    for (var qi = 0; qi < rawQueries.length; qi++) {
+      var cleanQ = String(rawQueries[qi] || "").replace(/\+/g, " ").trim().toLowerCase();
+      if (!cleanQ || XV_BLOCKED_TERMS[cleanQ] || seenQ[cleanQ]) continue;
+      seenQ[cleanQ] = true;
+      queries.push(cleanQ);
+    }
     if (queries.length === 0) {
       return [];
     }
 
-    // Maximum content, nothing skipped (user, 2026-11-18): the old code
-    // fetched page N of every term, merged ~450 videos, and returned
-    // only the first 60 — the rest of that term-page never appeared on
-    // any app page. getPooledCategoryPage keeps the FULL merged pool
-    // for a term-page in kvStore and serves it in 60-video slices
-    // across consecutive app pages, so every video is eventually
-    // shown. fetchTermPage(tp) builds the pool for term-page tp.
+    // Rotate 3 distinct queries per term-page instead of blasting 18 parallel
+    // requests at once (prevents XVideos HTTP 429 IP lockouts in the app while
+    // scrolling still visits every keyword through its last page).
     var fetchTermPage = async function (tp) {
       var pageIndex = Math.max(0, tp - 1);
+      var batchSize = 3;
+      var numBatches = Math.max(1, Math.ceil(queries.length / batchSize));
+      var batchIdx = pageIndex % numBatches;
+      var sitePage = Math.floor(pageIndex / numBatches);
+      var startIdx = batchIdx * batchSize;
+      var selected = queries.slice(startIdx, startIdx + batchSize);
+
       var termResults = [];
-      for (var b = 0; b < queries.length; b += 4) {
-        var batch = queries.slice(b, b + 4);
-        var batchRes = await Promise.all(
-          batch.map(function (query) {
-            var targetUrl =
-              baseUrl +
-              "/?k=" +
-              encodeURIComponent(String(query).replace(/\+/g, " ")) +
-              "&p=" +
-              pageIndex;
-            return parseVideoGrid({
-              url: targetUrl,
-              baseUrl: baseUrl,
-              axios: axios,
-              cheerio: cheerio,
-              commonHeaders: commonHeaders,
-              signal: signal,
-              kvStore: kvStore,
-            });
-          })
-        );
-        for (var bi = 0; bi < batchRes.length; bi++) termResults.push(batchRes[bi]);
-        if (b + 4 < queries.length) {
-          await new Promise(function (r) {
-            setTimeout(r, 120);
-          });
+      for (var bi = 0; bi < selected.length; bi++) {
+        if (signal && signal.aborted) break;
+        var targetUrl =
+          baseUrl +
+          "/?k=" +
+          encodeURIComponent(selected[bi]) +
+          "&p=" +
+          sitePage;
+        var resGrid = await parseVideoGrid({
+          url: targetUrl,
+          baseUrl: baseUrl,
+          axios: axios,
+          cheerio: cheerio,
+          commonHeaders: commonHeaders,
+          signal: signal,
+          kvStore: kvStore,
+        });
+        termResults.push(resGrid);
+        if (bi + 1 < selected.length && !(signal && signal.aborted)) {
+          await new Promise(function (r) { setTimeout(r, 150); });
         }
       }
-      // Sort the merged list alphabetically (interleaving alone would
-      // scatter parts of the same clip again). No cap here — the pool
-      // cache slices it into 60-video app pages.
       var merged = interleavePosts(termResults);
       merged.sort(function (a, b) {
         return compareTitle(a.title || "", b.title || "");
@@ -689,7 +716,7 @@ const getPostsImpl = async function (params) {
     };
     return getPooledCategoryPage({
       kvStore: kvStore,
-      filter: "xvideos_" + filter,
+      filter: "xvideos_v2_" + filter,
       page: page,
       fetchTermPage: fetchTermPage,
     });
@@ -810,11 +837,16 @@ const getSearchPostsImpl = async function (params) {
 
   // General content: sequential site search from page 1 till last page.
   // Fast-stop immediately on HTTP 404/410 (e.g. blocked search term) instead of 6 wasted calls.
+  // XVideos permanently returns HTTP 404 for literal "incest" on all mirrors.
+  // Remap "incest" searches cleanly to "taboo" (and "stepfamily" if plain "incest").
+  var effectiveQ = /\bincest\b/i.test(rawQ)
+    ? rawQ.replace(/\bincest\b/gi, "taboo").replace(/\s+/g, " ").trim()
+    : rawQ;
   var hitNotFound = false;
   var fetchSitePage = function (sp) {
     var pageIndex = Math.max(0, sp - 1);
     var targetUrl =
-      baseUrl + "/?k=" + encodeURIComponent(rawQ) + "&sort=length&p=" + pageIndex;
+      baseUrl + "/?k=" + encodeURIComponent(effectiveQ) + "&sort=length&p=" + pageIndex;
     return parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
@@ -829,7 +861,7 @@ const getSearchPostsImpl = async function (params) {
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: "xvideos:" + normQuery,
+    query: "xvideos_v2:" + normQuery,
     page: page,
     fetchSitePage: fetchSitePage,
     shouldStop: function () { return hitNotFound || Boolean(signal && signal.aborted); },

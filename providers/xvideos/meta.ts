@@ -159,7 +159,12 @@ function decodeHtmlEntities(input: string): string {
       const code = ent[1] === "x" || ent[1] === "X"
         ? parseInt(ent.slice(2), 16)
         : parseInt(ent.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+      if (!Number.isFinite(code) || code <= 0 || code > 0x10ffff) return full;
+      try {
+        return typeof String.fromCodePoint === "function"
+          ? String.fromCodePoint(code)
+          : (code <= 0xffff ? String.fromCharCode(code) : full);
+      } catch (e) { return full; }
     }
     return named[ent] ?? named[ent.toLowerCase()] ?? full;
   });
