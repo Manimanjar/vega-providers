@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.8
+// @vega-version 2.4.9
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -373,66 +373,159 @@ async function fetchSeriesParts(opts) {
 }
 
 // providers/pornhub/meta.ts
-var DEFAULT_BASE_URL = "https://de.pornhub.com";
+var DEFAULT_BASE_URL = "https://www.pornhub.org";
 var BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
+var HTTP_ORIGIN_RE = /^https?:\/\//i;
 var memoryCache = { data: null, expiresAt: 0 };
-async function getBase(kvStore, axios) {
+var NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "\u2013",
+  mdash: "\u2014",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  ldquo: "\u201C",
+  rdquo: "\u201D",
+  hellip: "\u2026",
+  copy: "\xA9",
+  reg: "\xAE",
+  trade: "\u2122",
+  times: "\xD7",
+  divide: "\xF7",
+  larr: "\u2190",
+  rarr: "\u2192",
+  uarr: "\u2191",
+  darr: "\u2193",
+  Agrave: "\xC0",
+  Aacute: "\xC1",
+  Acirc: "\xC2",
+  Atilde: "\xC3",
+  Auml: "\xC4",
+  Ccedil: "\xC7",
+  Egrave: "\xC8",
+  Eacute: "\xC9",
+  Ecirc: "\xCA",
+  Iacute: "\xCD",
+  Ntilde: "\xD1",
+  Oacute: "\xD3",
+  Ouml: "\xD6",
+  Uacute: "\xDA",
+  Uuml: "\xDC",
+  agrave: "\xE0",
+  aacute: "\xE1",
+  acirc: "\xE2",
+  atilde: "\xE3",
+  auml: "\xE4",
+  ccedil: "\xE7",
+  egrave: "\xE8",
+  eacute: "\xE9",
+  ecirc: "\xEA",
+  iacute: "\xED",
+  ntilde: "\xF1",
+  oacute: "\xF3",
+  ouml: "\xF6",
+  uacute: "\xFA",
+  uuml: "\xFC",
+  szlig: "\xDF"
+};
+function decodeHtmlEntities(input) {
+  let s = String(input == null ? "" : input);
+  if (s.indexOf("&") === -1) return s;
+  for (let pass = 0; pass < 2; pass++) {
+    const next = s.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+      if (ent.charAt(0) === "#") {
+        const cp = ent.charAt(1) === "x" || ent.charAt(1) === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+        if (!isNaN(cp) && cp > 0 && cp <= 1114111) {
+          try {
+            return String.fromCodePoint(cp);
+          } catch (e) {
+            return full;
+          }
+        }
+        return full;
+      }
+      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent) ? NAMED_ENTITIES[ent] : full;
+    });
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+async function getBase(kvStore) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      var custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        return custom.trim().replace(/\/+$/, "");
-      }
-    } catch (e) {
-    }
-    try {
-      var learned = await kvStore.get("pornhub_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {
-    }
-    try {
-      var cachedRaw = await kvStore.get(BASE_CACHE_KEY);
-      if (cachedRaw) {
-        var cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && cached.expiresAt > Date.now()) {
-          return String(cached.url).replace(/\/+$/, "");
+      const custom = await kvStore.get("baseUrlOverride");
+      if (custom && typeof custom === "string") {
+        const cleanCustom = custom.trim().replace(/\/+$/, "");
+        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+          return cleanCustom;
         }
       }
     } catch (e) {
     }
   }
-  var now = Date.now();
+  const now = Date.now();
   if (memoryCache.data && now < memoryCache.expiresAt) {
-    var cachedEntry = memoryCache.data["pornhub"];
-    if (cachedEntry && cachedEntry.url) {
-      return cachedEntry.url.replace(/\/+$/, "");
+    const cachedEntry = memoryCache.data["pornhub"];
+    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
+      return String(cachedEntry.url).trim().replace(/\/+$/, "");
+    }
+  }
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
+      if (cachedRaw) {
+        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
+          return String(cached.url).trim().replace(/\/+$/, "");
+        }
+      }
+    } catch (e) {
+    }
+    try {
+      const learned = await kvStore.get("pornhub_learnedDomain");
+      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
+        return learned.trim().replace(/\/+$/, "");
+      }
+    } catch (e) {
     }
   }
   return DEFAULT_BASE_URL;
 }
+function getDistinctMirrors(baseUrl) {
+  const list = [baseUrl, DEFAULT_BASE_URL, "https://de.pornhub.com"];
+  const out = [];
+  for (const item of list) {
+    const b = String(item || "").trim().replace(/\/+$/, "");
+    if (b && HTTP_ORIGIN_RE.test(b) && out.indexOf(b) === -1) out.push(b);
+  }
+  return out.slice(0, 2);
+}
 function parseViews(text) {
-  var t = String(text || "").replace(/views?/i, "").trim();
-  var m = t.match(/([\d.,]+)\s*([KM])?/i);
+  const t = String(text || "").replace(/views?/i, "").trim();
+  const m = t.match(/([\d.,]+)\s*([KM])?/i);
   if (!m) return 0;
-  var n = parseFloat(m[1].replace(/,/g, "")) || 0;
+  let n = parseFloat(m[1].replace(/,/g, "")) || 0;
   if (m[2] && m[2].toUpperCase() === "K") n *= 1e3;
   if (m[2] && m[2].toUpperCase() === "M") n *= 1e6;
   return Math.round(n);
 }
 function parseApiDuration(text) {
-  var parts = String(text || "").split(":").map(function(p) {
-    return parseInt(p, 10) || 0;
-  });
+  const parts = String(text || "").split(":").map((p) => parseInt(p, 10) || 0);
   if (parts.length === 0) return 0;
-  var s = 0;
-  for (var i = 0; i < parts.length; i++) s = s * 60 + parts[i];
+  let s = 0;
+  for (let i = 0; i < parts.length; i++) s = s * 60 + parts[i];
   return s;
 }
 function upgradePornhubImageUrl(url) {
   if (!url || typeof url !== "string") return "";
-  let cleanUrl = url.trim();
+  let cleanUrl = decodeHtmlEntities(url).trim().replace(/\\\//g, "/");
+  if (!cleanUrl || /^data:/i.test(cleanUrl) || /^javascript:/i.test(cleanUrl)) return "";
+  if (cleanUrl.startsWith("//")) cleanUrl = "https:" + cleanUrl;
   const origMatch = cleanUrl.match(
     /(?:https?:\/\/[^\/]+)?(\/(?:c\d+\/)?videos\/\d+\/\d+\/\d+\/original\/[^\/?#]+\.(?:jpe?g|png|webp))/i
   );
@@ -451,15 +544,19 @@ function extractViewkey(link) {
   const m = String(link || "").match(/viewkey=([a-zA-Z0-9]+)/i);
   return m ? m[1] : null;
 }
-async function fetchVideoById(viewkey, axios, candidateBases) {
-  const raceBases = candidateBases.slice(0, 4);
-  if (raceBases.length === 0) return null;
-  return new Promise((resolve) => {
-    let resolved = false;
-    let pending = raceBases.length;
-    for (const base of raceBases) {
-      const apiUrl = `${base}/webmasters/video_by_id?id=${viewkey}&thumbsize=large_hd`;
-      axios.get(apiUrl, {
+function normalizePageUrl(rawLink, baseUrl) {
+  const s = String(rawLink || "").trim();
+  if (!s) return "";
+  if (s.startsWith("//")) return "https:" + s;
+  if (HTTP_ORIGIN_RE.test(s)) return s;
+  return `${baseUrl.replace(/\/+$/, "")}${s.startsWith("/") ? "" : "/"}${s}`;
+}
+async function fetchVideoById(viewkey, axios, candidateBases, signal) {
+  for (const base of candidateBases) {
+    if (signal && signal.aborted) return null;
+    try {
+      const apiUrl = `${base}/webmasters/video_by_id?id=${encodeURIComponent(viewkey)}&thumbsize=large_hd`;
+      const res = await axios.get(apiUrl, {
         headers: {
           Accept: "application/json, text/plain, */*",
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
@@ -467,46 +564,45 @@ async function fetchVideoById(viewkey, axios, candidateBases) {
           Referer: `${base}/`,
           Cookie: "platform=pc; bs=0"
         },
+        signal,
         timeout: 4500
-      }).then((res) => {
-        if (!resolved && res.data && res.data.video) {
-          resolved = true;
-          resolve(res.data.video);
-        }
-      }).catch(() => {
-      }).finally(() => {
-        pending--;
-        if (pending === 0 && !resolved) resolve(null);
       });
+      let data = res && res.data;
+      if (typeof data === "string") {
+        try {
+          data = JSON.parse(data);
+        } catch (e) {
+          data = null;
+        }
+      }
+      if (data && data.video) return data.video;
+    } catch (e) {
+      if (signal && signal.aborted) return null;
+      const status = e && e.response && e.response.status;
+      if (status === 404 || status === 410) return null;
     }
-  });
+  }
+  return null;
 }
-var getMeta = async function({
-  link,
-  signal,
-  providerContext
-}) {
+var getMeta = async function(params) {
+  const { link, signal, providerContext } = params || {};
   const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
   if (!axios || !cheerio || !link) {
     return { title: "PornHub Video", type: "movie", linkList: [] };
   }
-  const baseUrl = await getBase(kvStore, axios);
+  if (signal && signal.aborted) {
+    return { title: "PornHub Video", type: "movie", linkList: [] };
+  }
+  const baseUrl = await getBase(kvStore);
   const viewkey = extractViewkey(link);
-  const safeWebUrl = link && link.startsWith("http") ? link : `https://de.pornhub.com${link && link.startsWith("/") ? "" : "/"}${link || ""}`;
-  const candidateBases = [
-    "https://de.pornhub.com",
-    "https://www.pornhub.org",
-    baseUrl,
-    "https://www.pornhub.com",
-    "https://rt.pornhub.com",
-    "https://www.pornhub.net"
-  ].filter((b, idx, arr) => b && arr.indexOf(b) === idx);
+  const safeWebUrl = normalizePageUrl(link, baseUrl);
+  const candidateBases = getDistinctMirrors(baseUrl);
   try {
     let apiVideo = null;
     if (viewkey) {
-      apiVideo = await fetchVideoById(viewkey, axios, candidateBases);
+      apiVideo = await fetchVideoById(viewkey, axios, candidateBases, signal);
     }
-    let title = apiVideo ? String(apiVideo.title || "").trim() : "";
+    let title = apiVideo ? decodeHtmlEntities(apiVideo.title || "").trim() : "";
     let image = "";
     if (apiVideo) {
       const metaCandidates = [apiVideo.default_thumb, apiVideo.thumb];
@@ -528,7 +624,7 @@ var getMeta = async function({
         for (const c of metaCandidates) {
           if (c && typeof c === "string") {
             const up = upgradePornhubImageUrl(c);
-            if (up && (up.includes("pix-fl.phncdn.com") || up.includes("pix-egi.phncdn.com") || up.includes("ei.phncdn.com"))) {
+            if (up && (up.includes("ei.phncdn.com") || up.includes("pix-egi.phncdn.com") || up.includes("pix-fl.phncdn.com") && up.includes("hdnea="))) {
               image = up;
               break;
             }
@@ -541,31 +637,41 @@ var getMeta = async function({
     }
     let tags = [];
     if (apiVideo && Array.isArray(apiVideo.tags)) {
-      tags = apiVideo.tags.map((t) => t.tag_name || t).filter(Boolean);
+      tags = apiVideo.tags.map((t) => decodeHtmlEntities(t.tag_name || t).trim()).filter(Boolean);
     }
     if (apiVideo && Array.isArray(apiVideo.categories)) {
       apiVideo.categories.forEach((c) => {
-        const catName = c.category || c;
+        const catName = decodeHtmlEntities(c.category || c).trim();
         if (catName && !tags.includes(catName)) tags.push(catName);
       });
     }
     const cast = [];
     if (apiVideo && Array.isArray(apiVideo.pornstars)) {
       apiVideo.pornstars.forEach((p) => {
-        const name = p.pornstar_name || p;
+        const name = decodeHtmlEntities(p.pornstar_name || p).trim();
         if (name && !cast.includes(name)) cast.push(name);
       });
     }
     let views = apiVideo ? parseInt(apiVideo.views, 10) || 1e3 : 1e3;
     let rawRating = apiVideo ? parseFloat(apiVideo.rating) || 0 : 0;
     let durationSec = apiVideo ? parseApiDuration(apiVideo.duration) : 600;
-    if (!apiVideo) {
-      const pathPart = viewkey ? `/view_video.php?viewkey=${viewkey}` : link.startsWith("http") ? new URL(link).pathname + new URL(link).search : link;
+    if (!apiVideo && !(signal && signal.aborted)) {
+      let pathPart = viewkey ? `/view_video.php?viewkey=${viewkey}` : safeWebUrl;
+      if (!viewkey && HTTP_ORIGIN_RE.test(safeWebUrl)) {
+        try {
+          const u = new URL(safeWebUrl);
+          pathPart = u.pathname + u.search;
+        } catch (e) {
+        }
+      }
+      let notFound = false;
       for (const curBase of candidateBases) {
+        if (signal && signal.aborted) break;
         const targetUrl = `${curBase}${pathPart.startsWith("/") ? "" : "/"}${pathPart}`;
         try {
           const res = await axios.get(targetUrl, {
             headers: {
+              ...commonHeaders || {},
               "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
               Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
               "Accept-Language": "en-US,en;q=0.9",
@@ -573,20 +679,18 @@ var getMeta = async function({
               Cookie: "platform=pc; bs=0"
             },
             signal,
-            timeout: 3e3,
+            timeout: 4500,
             maxRedirects: 3
           });
-          const html = res.data || "";
-          if (typeof html === "string" && html.length > 500) {
+          const html = res && typeof res.data === "string" ? res.data : "";
+          if (html.length > 500) {
             const $ = cheerio.load(html);
-            const htmlTitle = $("h1").first().text().trim() || $("title").first().text().replace(/- Pornhub\.com/i, "").trim();
-            if (htmlTitle && htmlTitle !== "Video") {
+            const htmlTitle = decodeHtmlEntities($("h1").first().text()).trim() || decodeHtmlEntities($("title").first().text().replace(/- Pornhub\.com/i, "")).trim();
+            if (htmlTitle && htmlTitle !== "Video" && htmlTitle !== "Page Not Found") {
               title = htmlTitle;
             }
             const ogImg = $('meta[property="og:image"]').attr("content") || $('meta[name="twitter:image"]').attr("content");
-            if (ogImg) {
-              image = upgradePornhubImageUrl(ogImg);
-            }
+            if (ogImg) image = upgradePornhubImageUrl(ogImg);
             const pageViews = parseViews($(".views").first().text());
             if (pageViews > 0) views = pageViews;
             const durMeta = $('meta[property="video:duration"]').attr("content");
@@ -594,14 +698,33 @@ var getMeta = async function({
               const d = parseInt(durMeta, 10) || 0;
               if (d > 0) durationSec = d;
             }
-            $('a[href*="/video/tag/"], a[href*="/categories/"]').each(function(_, el) {
-              const t = $(el).text().trim();
+            $('a[href*="/video/tag/"], a[href*="/categories/"]').each((_, el) => {
+              const t = decodeHtmlEntities($(el).text()).trim();
               if (t && !tags.includes(t) && tags.length < 30) tags.push(t);
             });
             break;
           }
         } catch (e) {
+          const st = e && e.response && e.response.status;
+          if (st === 404 || st === 410) {
+            notFound = true;
+            break;
+          }
         }
+      }
+      if (notFound && !title) {
+        return {
+          title: "Not Found",
+          synopsis: "Video not found on PornHub.",
+          image: "",
+          poster: "",
+          imdbId: "",
+          type: "movie",
+          tags: [],
+          cast: [],
+          rating: "0/10",
+          linkList: []
+        };
       }
     }
     const finalTitle = title || (viewkey ? `PornHub Video ${viewkey}` : "PornHub Video");
@@ -613,18 +736,19 @@ var getMeta = async function({
     if (cast.length > 0) synopsis += ` Starring ${cast.join(", ")}.`;
     if (tags.length > 0) synopsis += ` Tags: ${tags.slice(0, 8).join(", ")}.`;
     const ratingStr = rawRating > 0 ? (rawRating > 10 ? (rawRating / 10).toFixed(1) : rawRating.toFixed(1)) + "/10" : "7.2/10";
-    var parsed = parsePartTitle(finalTitle);
-    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(finalTitle)) {
-      var seriesParts = [];
+    const parsed = parsePartTitle(finalTitle);
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(finalTitle) && !(signal && signal.aborted)) {
+      let seriesParts = [];
       try {
         seriesParts = await Promise.race([
           fetchSeriesParts({
             axios,
             cheerio,
-            baseUrl: "https://de.pornhub.com",
+            baseUrl,
             site: "pornhub",
             baseTitle: parsed.base,
-            commonHeaders
+            commonHeaders,
+            signal
           }),
           new Promise((resolve) => setTimeout(() => resolve([]), 1500))
         ]);
@@ -632,10 +756,10 @@ var getMeta = async function({
         seriesParts = [];
       }
       if (seriesParts.length >= 2) {
-        var firstImage = seriesParts[0] && seriesParts[0].image || finalImage;
-        var cleanFirstImage = upgradePornhubImageUrl(firstImage);
+        const firstImage = seriesParts[0] && seriesParts[0].image || finalImage;
+        const cleanFirstImage = upgradePornhubImageUrl(firstImage);
         return {
-          title: parsed.base || finalTitle,
+          title: decodeHtmlEntities(parsed.base || finalTitle),
           synopsis: `${parsed.base} \u2014 ${seriesParts.length} parts. ${cast.length > 0 ? "Starring " + cast.join(", ") + "." : ""}`,
           image: cleanFirstImage,
           poster: cleanFirstImage,
@@ -650,13 +774,11 @@ var getMeta = async function({
           linkList: [
             {
               title: "Parts",
-              directLinks: seriesParts.map(function(p) {
-                return {
-                  title: p.title || "Part",
-                  link: p.link && p.link.startsWith("http") ? p.link : `https://de.pornhub.com${p.link?.startsWith("/") ? "" : "/"}${p.link || ""}`,
-                  type: "movie"
-                };
-              })
+              directLinks: seriesParts.map((p) => ({
+                title: decodeHtmlEntities(p.title || "Part"),
+                link: normalizePageUrl(p.link || "", baseUrl),
+                type: "movie"
+              }))
             }
           ]
         };
