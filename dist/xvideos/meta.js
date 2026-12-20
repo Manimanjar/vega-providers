@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.8
+// @vega-version 2.4.9
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -473,6 +473,30 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
     }
   });
 }
+function decodeHtmlEntities(input) {
+  const named = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    hellip: "\u2026",
+    lsquo: "\u2018",
+    rsquo: "\u2019",
+    ldquo: "\u201C",
+    rdquo: "\u201D"
+  };
+  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    if (ent[0] === "#") {
+      const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+    }
+    return named[ent.toLowerCase()] ?? full;
+  });
+}
 function parseDurationSeconds(text) {
   if (!text) return 0;
   let sec = 0;
@@ -534,7 +558,7 @@ var getMeta = async function({
     const playerTitleMatch = html.match(
       /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
     );
-    const decodedPlayerTitle = playerTitleMatch ? playerTitleMatch[2].replace(/\\(['"\\])/g, "$1") : null;
+    const decodedPlayerTitle = playerTitleMatch ? decodeHtmlEntities(playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")).trim() : null;
     const title = decodedPlayerTitle || $("h2.page-title, .page-title, title").first().text().replace(/- XVIDEOS\.COM/i, "").trim() || "Video";
     const playerThumbMatch = html.match(
       /html5player\.setThumbUrl\s*\(\s*['"]([^'"]+)['"]\s*\)/i

@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.8
+// @vega-version 2.4.9
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -550,6 +550,7 @@ async function getPooledSearchPage(opts) {
   var page = Math.max(1, opts.page || 1);
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
+  var shouldStop = opts.shouldStop;
   var terms = opts.terms;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
@@ -580,6 +581,7 @@ async function getPooledSearchPage(opts) {
       var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
         var currentTerm = terms[curTermIdx];
         var pagePosts = [];
         try {
@@ -587,7 +589,7 @@ async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -597,6 +599,7 @@ async function getPooledSearchPage(opts) {
             pagePosts = [];
           }
         }
+        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 2) {
@@ -632,6 +635,7 @@ async function getPooledSearchPage(opts) {
       var emptyStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
         try {
@@ -639,7 +643,7 @@ async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -650,6 +654,7 @@ async function getPooledSearchPage(opts) {
           }
         }
         fetchedPages = sp;
+        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 3) break;
@@ -1389,6 +1394,7 @@ async function parseVideoGrid(options) {
           var code = e && e.code;
           if (status === 404 || status === 410) {
             notFound = true;
+            if (typeof options.onNotFound === "function") options.onNotFound();
             break;
           }
           if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
@@ -1471,7 +1477,10 @@ async function parseVideoGrid(options) {
     });
     return posts;
   } catch (err) {
-    console.error("XVideos posts error:", err && err.message ? err.message : err);
+    var errSt = err && err.response && err.response.status;
+    if (errSt !== 404 && errSt !== 410) {
+      console.error("XVideos posts error:", err && err.message ? err.message : err);
+    }
     return [];
   }
 }
@@ -1708,6 +1717,9 @@ var getSearchPostsImpl = async function(params) {
       query: "xvideos_3d:" + normQuery,
       page,
       terms,
+      shouldStop: function() {
+        return Boolean(signal && signal.aborted);
+      },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
         var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -1723,6 +1735,7 @@ var getSearchPostsImpl = async function(params) {
       }
     });
   }
+  var hitNotFound = false;
   var fetchSitePage = function(sp) {
     var pageIndex = Math.max(0, sp - 1);
     var targetUrl = baseUrl + "/?k=" + encodeURIComponent(rawQ) + "&sort=length&p=" + pageIndex;
@@ -1733,14 +1746,20 @@ var getSearchPostsImpl = async function(params) {
       cheerio,
       commonHeaders,
       signal,
-      kvStore
+      kvStore,
+      onNotFound: function() {
+        hitNotFound = true;
+      }
     });
   };
   return getPooledSearchPage({
     kvStore,
     query: "xvideos:" + normQuery,
     page,
-    fetchSitePage
+    fetchSitePage,
+    shouldStop: function() {
+      return hitNotFound || Boolean(signal && signal.aborted);
+    }
   });
 };
 var getSearchPosts = async function(params) {
