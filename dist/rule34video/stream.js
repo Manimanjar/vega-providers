@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -26,14 +26,23 @@ __export(stream_exports, {
 });
 module.exports = __toCommonJS(stream_exports);
 var DEFAULT_BASE_URL = "https://rule34video.com";
+var HTTP_ORIGIN_RE = /^https?:\/\//i;
 var memoryCache = { data: null, expiresAt: 0 };
-async function getBase(kvStore, axios) {
+function cleanStreamUrl(raw, baseUrl) {
+  let u = String(raw || "").trim().replace(/\\\//g, "/").replace(/&amp;/g, "&").replace(/^function\/\d+\//i, "");
+  if (!u || u === "#" || /^javascript:/i.test(u)) return "";
+  if (HTTP_ORIGIN_RE.test(u)) return u;
+  if (u.startsWith("//")) return "https:" + u;
+  if (u.startsWith("/")) return baseUrl.replace(/\/+$/, "") + u;
+  return "";
+}
+async function getBase(kvStore) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string" && custom.trim().length > 0) {
+      if (custom && typeof custom === "string") {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -43,8 +52,8 @@ async function getBase(kvStore, axios) {
   const now = Date.now();
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["rule34video"];
-    if (cachedEntry && cachedEntry.url) {
-      return cachedEntry.url.replace(/\/+$/, "");
+    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
+      return String(cachedEntry.url).trim().replace(/\/+$/, "");
     }
   }
   if (kvStore && typeof kvStore.get === "function") {
@@ -52,78 +61,129 @@ async function getBase(kvStore, axios) {
       const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && cached.expiresAt > now) {
-          return String(cached.url).replace(/\/+$/, "");
+        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
+          return String(cached.url).trim().replace(/\/+$/, "");
         }
       }
     } catch (e) {
     }
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
+      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
+        return learned.trim().replace(/\/+$/, "");
       }
     } catch (e) {
     }
   }
   return DEFAULT_BASE_URL;
 }
-async function resolveDirectUrl(url, axios, defaultHeaders) {
+function classifyQuality(lbl, urlStr, fallbackIndex) {
+  const t = String(lbl || "").toLowerCase();
+  const u = String(urlStr || "").toLowerCase();
+  if (t.includes("4k") || t.includes("2160") || u.includes("2160p") || u.includes("_4k")) {
+    return { qual: "2160", rank: 2160, label: "Direct 4K Ultra HD (High Speed CDN)" };
+  }
+  if (t.includes("1080") || u.includes("1080p")) {
+    return { qual: "1080", rank: 1080, label: "Direct 1080p Full HD (High Speed CDN)" };
+  }
+  if (t.includes("720") || u.includes("720p")) {
+    return { qual: "720", rank: 720, label: "Direct 720p HD (High Speed CDN)" };
+  }
+  if (t.includes("480") || u.includes("480p")) {
+    return { qual: "480", rank: 480, label: "Direct 480p SD (High Speed CDN)" };
+  }
+  if (t.includes("360") || u.includes("360p") || u.includes("_360")) {
+    return { qual: "360", rank: 360, label: "Direct 360p (High Speed CDN)" };
+  }
+  return {
+    qual: fallbackIndex === 0 ? "auto" : "auto_" + fallbackIndex,
+    rank: 100 - fallbackIndex,
+    label: "Direct HD (High Speed CDN)"
+  };
+}
+function resolveLocation(loc, baseUrl) {
+  try {
+    const abs = new URL(loc, baseUrl).toString();
+    return HTTP_ORIGIN_RE.test(abs) ? abs : "";
+  } catch (e) {
+    return HTTP_ORIGIN_RE.test(loc) ? loc : "";
+  }
+}
+async function resolveDirectUrl(url, axios, defaultHeaders, signal) {
+  if (signal && signal.aborted) return url;
+  const reqHeaders = {
+    "User-Agent": defaultHeaders["User-Agent"] || "Mozilla/5.0",
+    Referer: defaultHeaders["Referer"] || "https://rule34video.com/"
+  };
+  if (defaultHeaders["Cookie"]) {
+    reqHeaders["Cookie"] = defaultHeaders["Cookie"];
+  }
   if (typeof fetch === "function") {
     try {
       const controller = typeof AbortController === "function" ? new AbortController() : null;
+      const onParentAbort = () => {
+        if (controller) controller.abort();
+      };
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onParentAbort, { once: true });
+      }
       const timeoutId = controller ? setTimeout(() => controller.abort(), 3500) : null;
-      const res = await fetch(url, {
-        method: "HEAD",
-        redirect: "manual",
-        headers: {
-          "User-Agent": defaultHeaders["User-Agent"] || "Mozilla/5.0",
-          Referer: defaultHeaders["Referer"] || "https://rule34video.com/"
-        },
-        signal: controller ? controller.signal : void 0
-      });
-      if (timeoutId) clearTimeout(timeoutId);
-      if (res && res.status >= 300 && res.status < 400) {
-        const loc = res.headers.get("location");
-        if (loc && loc.startsWith("http")) return loc;
+      try {
+        const res = await fetch(url, {
+          method: "HEAD",
+          redirect: "manual",
+          headers: reqHeaders,
+          signal: controller ? controller.signal : void 0
+        });
+        if (res && res.status >= 300 && res.status < 400) {
+          const loc = res.headers.get("location");
+          if (loc) {
+            const resolved = resolveLocation(loc, url);
+            if (resolved) return resolved;
+          }
+        }
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onParentAbort);
+        }
       }
     } catch (e) {
     }
   }
+  if (signal && signal.aborted) return url;
   if (axios && typeof axios.head === "function") {
     try {
       const aRes = await axios.head(url, {
-        headers: defaultHeaders,
+        headers: reqHeaders,
         maxRedirects: 0,
         validateStatus: (status) => status >= 200 && status < 400,
-        timeout: 3500
+        timeout: 3500,
+        signal
       });
       if (aRes && aRes.headers && aRes.headers.location) {
-        const aLoc = aRes.headers.location;
-        if (aLoc && aLoc.startsWith("http")) return aLoc;
+        const resolved = resolveLocation(String(aRes.headers.location), url);
+        if (resolved) return resolved;
       }
     } catch (e) {
-      if (e.response && e.response.headers && e.response.headers.location) {
-        const eLoc = e.response.headers.location;
-        if (eLoc && eLoc.startsWith("http")) return eLoc;
+      if (e && e.response && e.response.headers && e.response.headers.location) {
+        const resolved = resolveLocation(String(e.response.headers.location), url);
+        if (resolved) return resolved;
       }
     }
   }
   return url;
 }
-var getStream = async function({
-  link,
-  type,
-  signal,
-  providerContext,
-  isDownload
-}) {
+var getStream = async function(params) {
+  const { link, signal, providerContext } = params || {};
   const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
   if (!axios || !cheerio || !link) return [];
-  const baseUrl = await getBase(kvStore, axios);
-  const videoPageUrl = link.startsWith("http") ? link : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+  if (signal && signal.aborted) return [];
+  const baseUrl = await getBase(kvStore);
+  const videoPageUrl = cleanStreamUrl(link, baseUrl);
+  if (!videoPageUrl) return [];
   const defaultHeaders = {
-    ...commonHeaders,
+    ...commonHeaders || {},
     Referer: baseUrl + "/",
     Origin: baseUrl,
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -134,105 +194,64 @@ var getStream = async function({
     const res = await axios.get(videoPageUrl, {
       headers: defaultHeaders,
       signal,
+      timeout: 12e3,
       maxRedirects: 5
     });
-    const html = res.data;
+    const html = res && typeof res.data === "string" ? res.data : "";
+    if (!html) return [];
     const rawCookies = res.headers && res.headers["set-cookie"];
     const cookieArr = Array.isArray(rawCookies) ? rawCookies : typeof rawCookies === "string" ? [rawCookies] : [];
-    const pageCookies = cookieArr.map((c) => c.split(";")[0]).join("; ");
+    const pageCookies = cookieArr.map((c) => String(c || "").split(";")[0].trim()).filter(Boolean).join("; ");
     const streams = [];
     const addedUrls = /* @__PURE__ */ new Set();
     const seenQualities = /* @__PURE__ */ new Set();
     const rawVariants = [];
     const flashVarUrlMap = [];
-    for (const m of html.matchAll(/(video_(?:alt_)?url\d*):\s*['"](https?:\/\/[^'"]+)['"]/g)) {
-      flashVarUrlMap.push({ key: m[1], url: m[2] });
+    for (const m of html.matchAll(/(video_(?:alt_)?url\d*):\s*['"]([^'"]+)['"]/g)) {
+      const cleaned = cleanStreamUrl(m[2], baseUrl);
+      if (cleaned) flashVarUrlMap.push({ key: m[1], url: cleaned });
     }
     const flashVarLabelMap = {};
     for (const m of html.matchAll(/(video_(?:alt_)?url\d*)_text:\s*['"]([^'"]+)['"]/g)) {
       flashVarLabelMap[m[1]] = m[2];
     }
+    let unknownIdx = 0;
     for (let i = 0; i < flashVarUrlMap.length; i++) {
       const u = flashVarUrlMap[i].url;
-      const lbl = (flashVarLabelMap[flashVarUrlMap[i].key] || "").toLowerCase();
-      const uLow = u.toLowerCase();
       if (!u || addedUrls.has(u)) continue;
-      let qual = "720";
-      let rank = 720;
-      let label = "Direct 720p HD (High Speed CDN)";
-      if (lbl.includes("4k") || lbl.includes("2160") || uLow.includes("2160p") || uLow.includes("_4k")) {
-        qual = "2160";
-        rank = 2160;
-        label = "Direct 4K Ultra HD (High Speed CDN)";
-      } else if (lbl.includes("1080") || uLow.includes("1080p")) {
-        qual = "1080";
-        rank = 1080;
-        label = "Direct 1080p Full HD (High Speed CDN)";
-      } else if (lbl.includes("720") || uLow.includes("720p")) {
-        qual = "720";
-        rank = 720;
-        label = "Direct 720p HD (High Speed CDN)";
-      } else if (lbl.includes("480") || uLow.includes("480p")) {
-        qual = "480";
-        rank = 480;
-        label = "Direct 480p SD (High Speed CDN)";
-      } else if (lbl.includes("360") || uLow.includes("360p") || uLow.includes("_360")) {
-        qual = "360";
-        rank = 360;
-        label = "Direct 360p (High Speed CDN)";
-      }
-      if (seenQualities.has(qual)) continue;
-      seenQualities.add(qual);
+      const lbl = flashVarLabelMap[flashVarUrlMap[i].key] || "";
+      const q = classifyQuality(lbl, u, unknownIdx);
+      if (q.qual.startsWith("auto")) unknownIdx++;
+      if (seenQualities.has(q.qual)) continue;
+      seenQualities.add(q.qual);
       addedUrls.add(u);
-      rawVariants.push({ label, url: u, quality: qual, rank });
+      rawVariants.push({ label: q.label, url: u, quality: q.qual.startsWith("auto") ? "auto" : q.qual, rank: q.rank });
     }
     const $ = cheerio.load(html);
     $("a.tag_item_download, a[href*='download=true']").each((_, el) => {
-      const href = $(el).attr("href");
-      const text = $(el).text().trim();
+      const href = cleanStreamUrl($(el).attr("href") || "", baseUrl);
+      const text = String($(el).text() || "").trim();
       if (!href || addedUrls.has(href)) return;
-      let qual = "720";
-      let rank = 720;
-      let label = "Direct 720p HD (High Speed CDN)";
-      const tLow = text.toLowerCase();
-      const hLow = href.toLowerCase();
-      if (tLow.includes("4k") || tLow.includes("2160") || hLow.includes("2160p") || hLow.includes("_4k")) {
-        qual = "2160";
-        rank = 2160;
-        label = "Direct 4K Ultra HD (High Speed CDN)";
-      } else if (tLow.includes("1080") || hLow.includes("1080p")) {
-        qual = "1080";
-        rank = 1080;
-        label = "Direct 1080p Full HD (High Speed CDN)";
-      } else if (tLow.includes("720") || hLow.includes("720p")) {
-        qual = "720";
-        rank = 720;
-        label = "Direct 720p HD (High Speed CDN)";
-      } else if (tLow.includes("480") || hLow.includes("480p")) {
-        qual = "480";
-        rank = 480;
-        label = "Direct 480p SD (High Speed CDN)";
-      } else if (tLow.includes("360") || hLow.includes("360p") || hLow.includes("_360")) {
-        qual = "360";
-        rank = 360;
-        label = "Direct 360p (High Speed CDN)";
-      }
-      if (seenQualities.has(qual)) return;
-      seenQualities.add(qual);
+      const q = classifyQuality(text, href, unknownIdx);
+      if (q.qual.startsWith("auto")) unknownIdx++;
+      if (seenQualities.has(q.qual)) return;
+      seenQualities.add(q.qual);
       addedUrls.add(href);
-      rawVariants.push({ label, url: href, quality: qual, rank });
+      rawVariants.push({ label: q.label, url: href, quality: q.qual.startsWith("auto") ? "auto" : q.qual, rank: q.rank });
     });
     rawVariants.sort((a, b) => b.rank - a.rank);
     const resolveHeaders = {
       ...defaultHeaders,
-      Cookie: pageCookies || void 0,
       Referer: videoPageUrl
     };
+    if (pageCookies) {
+      resolveHeaders.Cookie = pageCookies;
+    }
     await Promise.all(
       rawVariants.map(async (item) => {
         try {
-          const direct = await resolveDirectUrl(item.url, axios, resolveHeaders);
-          if (direct && direct.startsWith("http") && direct !== item.url) {
+          const direct = await resolveDirectUrl(item.url, axios, resolveHeaders, signal);
+          if (direct && HTTP_ORIGIN_RE.test(direct) && direct !== item.url) {
             item.url = direct;
           }
         } catch (e) {
