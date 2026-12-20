@@ -27,21 +27,16 @@ async function getBase(kvStore: any, axios: any): Promise<string> {
     }
   }
 
-  if (axios) {
+  if (kvStore && typeof kvStore.get === "function") {
     try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 4000 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 3600000;
-        const entry = res.data["rule34video"];
-        if (entry && entry.url) {
-          return entry.url.replace(/\/+$/, "");
+      const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
+      if (cachedRaw) {
+        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && cached.expiresAt > now) {
+          return String(cached.url).replace(/\/+$/, "");
         }
       }
     } catch (e) {}
-  }
-
-  if (kvStore && typeof kvStore.get === "function") {
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
       if (learned && typeof learned === "string" && learned.startsWith("http")) {
@@ -79,12 +74,17 @@ async function getStoredAlbum(kvStore: any, url: string, rawLink: string): Promi
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "Rule34Video", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBase(kvStore, axios);
   const url = link.startsWith("http")
     ? link
@@ -130,6 +130,8 @@ export const getMeta = async function ({
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Referer: baseUrl + "/",
       },
+      signal,
+      timeout: 12000,
       maxRedirects: 5,
     });
 

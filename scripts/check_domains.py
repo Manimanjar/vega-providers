@@ -19,18 +19,13 @@ URLS_FILE = os.path.join(REPO_DIR, "urls.json")
 DISCOVERY_API = "https://google.analytis.top/analytisa"
 
 CANDIDATE_FILMYFLY_MIRRORS = [
-    "https://filmyfly.kred",
+    "https://filmyfly.ml",
     "https://filmyfly.ee",
-    "https://filmyfly.gift",
-    "https://filmyfly.net",
-    "https://filmyfly.ca",
-    "https://filmyfly.info",
-    "https://filmyfly.io"
 ]
 
 CANDIDATE_PORNHUB_MIRRORS = [
-    "https://www.pornhub.com",
     "https://www.pornhub.org",
+    "https://www.pornhub.com",
     "https://www.pornhub.net",
     "https://rt.pornhub.com"
 ]
@@ -86,7 +81,12 @@ def probe_mirror(url):
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             if 200 <= resp.status < 400:
+                body = resp.read(20000).decode("utf-8", errors="ignore")
                 final_url = resp.geturl()
+                if "filmyfly.immo" in final_url.lower():
+                    return None
+                if "row-thumb-link" not in body and "movie-category" not in body:
+                    return None
                 from urllib.parse import urlparse
                 parsed = urlparse(final_url)
                 return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")

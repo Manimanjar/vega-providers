@@ -99,7 +99,10 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
         learned.startsWith("http") &&
         !learned.includes("instavipclub")
       ) {
-        return learned.replace(/\/+$/, "");
+        const cleanLearned = learned.replace(/\/+$/, "");
+        memoryCache.url = cleanLearned;
+        memoryCache.expiresAt = now + 300000;
+        return cleanLearned;
       }
     } catch (e) {}
   }
@@ -146,11 +149,13 @@ export function recordRedirect(res: any, currentBase: string, kvStore: any) {
       ) {
         memoryCache.url = origin;
         memoryCache.expiresAt = Date.now() + 1800000;
-        kvStore?.set(LEARNED_KEY, origin);
-        kvStore?.set(
-          BASE_CACHE_KEY,
-          JSON.stringify({ url: origin, expiresAt: Date.now() + 1800000 })
-        );
+        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {});
+        Promise.resolve(
+          kvStore?.set(
+            BASE_CACHE_KEY,
+            JSON.stringify({ url: origin, expiresAt: Date.now() + 1800000 })
+          )
+        ).catch(() => {});
       }
     } catch (e) {}
   }

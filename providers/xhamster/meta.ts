@@ -40,12 +40,17 @@ function parseInitials(html: string): any | null {
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, kvStore } = providerContext;
+  const { axios, cheerio, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "XHamster Video", type: "movie", linkList: [] };
+  }
   let safeWebUrl = link || "";
 
   try {
@@ -63,7 +68,10 @@ export const getMeta = async function ({
         sessionCookie = (await kvStore.get("sessionCookie")) || "";
       } catch (e) {}
     }
-    const cookieHeader = String(sessionCookie || "").trim();
+    const cookieHeader = String(sessionCookie || "")
+      .replace(/^cookie\s*:\s*/i, "")
+      .replace(/[\r\n\t]+/g, " ")
+      .trim();
 
     const res = await axios.get(targetUrl, {
       headers: {
@@ -73,6 +81,7 @@ export const getMeta = async function ({
         Referer: `${baseUrl}/`,
         ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       },
+      signal,
       timeout: 15000,
       maxRedirects: 3,
     });

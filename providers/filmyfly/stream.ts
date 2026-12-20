@@ -54,7 +54,7 @@ async function extractFromFilesdl(
           validateStatus: (s: number) => s >= 200 && s < 400,
           timeout: 4000,
         });
-        const location = redRes.headers.location;
+        const location = redRes.headers && redRes.headers.location;
         if (location && location.startsWith("http")) {
           seen.add(location);
           streams.push({
@@ -63,6 +63,15 @@ async function extractFromFilesdl(
             type: "mp4",
             quality: q,
             headers: { "User-Agent": USER_AGENT },
+          });
+        } else if (!seen.has(cleanFffast)) {
+          seen.add(cleanFffast);
+          streams.push({
+            server: `Fast Direct Stream (10Gbps) [${q}p]`,
+            link: cleanFffast,
+            type: "mp4",
+            quality: q,
+            headers: { "User-Agent": USER_AGENT, Referer: targetUrl },
           });
         }
       } catch (e) {
@@ -172,8 +181,8 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const { axios, cheerio } = providerContext;
-  if (!link) return [];
+  const { axios, cheerio } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) return [];
 
   // Normalize /drive/ to /cloud/ so highest qualities don't hit challenge page
   let cleanLink = link;
@@ -263,7 +272,7 @@ export const getStream = async function ({
     const $ = cheerio.load(html);
 
     const btnHref = $(".dlbtn a, a.bg2, a[href*='linkmake'], a[href*='filesdl']").first().attr("href");
-    if (btnHref && btnHref.startsWith("http")) {
+    if (btnHref && btnHref.startsWith("http") && btnHref !== cleanLink && btnHref !== link) {
       return getStream({
         link: btnHref,
         type,

@@ -124,7 +124,7 @@ export async function getPosts(
   } else {
     const catCfg = getCategoryConfig(filter);
     if (catCfg) {
-      const query = (catCfg.title || filter).toLowerCase();
+      const query = filter === "rel_other" ? "uncle" : (catCfg.title || filter).toLowerCase();
       const q = encodeURIComponent(query);
       targetUrl = page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
     } else {

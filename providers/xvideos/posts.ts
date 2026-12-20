@@ -80,29 +80,6 @@ async function getBase(kvStore, axios) {
     } catch (e) {}
   }
 
-  if (axios) {
-    try {
-      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 3600000;
-        var entry = res.data["xvideos"];
-        if (entry && entry.url) {
-          var cleanEntry = entry.url.replace(/\/+$/, "");
-          if (kvStore && typeof kvStore.set === "function") {
-            try {
-              await kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: now + 3600000 })
-              );
-            } catch (e) {}
-          }
-          return cleanEntry;
-        }
-      }
-    } catch (e) {}
-  }
-
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var learned = await kvStore.get("xvideos_learnedDomain");
@@ -110,6 +87,30 @@ async function getBase(kvStore, axios) {
         return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
+  }
+
+  memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
+  memoryCache.expiresAt = now + 300000;
+  if (axios) {
+    axios
+      .get(URLS_ENDPOINT, { timeout: 2500 })
+      .then(function (res) {
+        if (res.data && typeof res.data === "object") {
+          memoryCache.data = res.data;
+          memoryCache.expiresAt = Date.now() + 3600000;
+          var entry = res.data["xvideos"];
+          if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
+            var cleanEntry = String(entry.url).replace(/\/+$/, "");
+            Promise.resolve(
+              kvStore.set(
+                BASE_CACHE_KEY,
+                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 3600000 })
+              )
+            ).catch(function () {});
+          }
+        }
+      })
+      .catch(function () {});
   }
 
   return DEFAULT_BASE_URL;
@@ -124,7 +125,7 @@ function updateLearnedDomain(res, baseUrl, kvStore) {
       var parsed = new URL(finalUrl);
       var origin = parsed.origin;
       if (origin && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
-        kvStore.set("xvideos_learnedDomain", origin);
+        Promise.resolve(kvStore.set("xvideos_learnedDomain", origin)).catch(function () {});
       }
     }
   } catch (e) {}
@@ -570,6 +571,7 @@ const getPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -588,8 +590,7 @@ const getPostsImpl = async function (params) {
     kvStore: kvStore,
   };
   if (await is3DOn(kvStore)) {
-    var threeDPosts = await get3DPostsForFilter(threeDContext, filter, page);
-    if (threeDPosts && threeDPosts.length > 0) return threeDPosts;
+    return (await get3DPostsForFilter(threeDContext, filter, page)) || [];
   }
 
   if (category && category.mode === "keep_existing") {
@@ -680,7 +681,7 @@ const getPostsImpl = async function (params) {
     };
     return getPooledCategoryPage({
       kvStore: kvStore,
-      filter: filter,
+      filter: "xvideos_" + filter,
       page: page,
       fetchTermPage: fetchTermPage,
     });
@@ -752,6 +753,7 @@ const getSearchPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -760,7 +762,9 @@ const getSearchPostsImpl = async function (params) {
   var baseUrl = await getBase(kvStore, axios);
   // Normalized query is the pool's key: same search = same pool, so
   // scrolling reuses the cached results instead of re-fetching.
-  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
+  var rawQ = String(searchQuery || "").trim();
+  if (!rawQ) return [];
+  var normQuery = rawQ.toLowerCase().replace(/\s+/g, " ");
 
   var threeDOn = await is3DOn(kvStore);
 
@@ -770,7 +774,7 @@ const getSearchPostsImpl = async function (params) {
     });
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "3d:" + normQuery,
+      query: "xvideos_3d:" + normQuery,
       page: page,
       terms: terms,
       fetchTermPage: function (term, sp) {
@@ -794,7 +798,7 @@ const getSearchPostsImpl = async function (params) {
   var fetchSitePage = function (sp) {
     var pageIndex = Math.max(0, sp - 1);
     var targetUrl =
-      baseUrl + "/?k=" + encodeURIComponent(searchQuery.trim()) + "&sort=length&p=" + pageIndex;
+      baseUrl + "/?k=" + encodeURIComponent(rawQ) + "&sort=length&p=" + pageIndex;
     return parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
@@ -808,7 +812,7 @@ const getSearchPostsImpl = async function (params) {
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: normQuery,
+    query: "xvideos:" + normQuery,
     page: page,
     fetchSitePage: fetchSitePage,
   });

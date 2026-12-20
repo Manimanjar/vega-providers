@@ -171,6 +171,9 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = (await fetchTermPage(tp)) || [];
+  if (rawPosts.length === 0) {
+    return [];
+  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -362,6 +365,7 @@ export async function getPooledSearchPage(opts) {
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
     if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
       var emptyStreak = 0;
+      var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
         var currentTerm = terms[curTermIdx];
@@ -386,9 +390,11 @@ export async function getPooledSearchPage(opts) {
           if (emptyStreak >= 2) {
             // Reached last page of this keyword; move to next keyword
             emptyStreak = 0;
+            emptyTermStreak++;
             curTermIdx++;
             curTermPage = 1;
             dupStreak = 0;
+            if (pool.length === 0 && emptyTermStreak >= 4) break;
             continue;
           } else {
             curTermPage++;
@@ -396,6 +402,7 @@ export async function getPooledSearchPage(opts) {
           }
         }
         emptyStreak = 0;
+        emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
         curTermPage++;

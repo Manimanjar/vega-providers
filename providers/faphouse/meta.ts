@@ -18,12 +18,17 @@ function parseDurationSeconds(text: string): number {
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, kvStore } = providerContext;
+  const { axios, cheerio, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "FapHouse Video", type: "movie", linkList: [] };
+  }
   let safeWebUrl = link || "";
 
   try {
@@ -39,8 +44,20 @@ export const getMeta = async function ({
         "User-Agent": DEFAULT_USER_AGENT,
         Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         Referer: `${baseUrl}/`,
-        Cookie: "siteMode=desktop; locale=en;",
+        Cookie: await (async () => {
+          let sc = "";
+          if (kvStore && typeof kvStore.get === "function") {
+            try {
+              sc = String((await kvStore.get("sessionCookie")) || "")
+                .replace(/^cookie\s*:\s*/i, "")
+                .replace(/[\r\n\t]+/g, " ")
+                .trim();
+            } catch (e) {}
+          }
+          return sc ? `siteMode=desktop; locale=en; ${sc}` : "siteMode=desktop; locale=en;";
+        })(),
       },
+      signal,
       timeout: 10000,
       maxRedirects: 3,
     });

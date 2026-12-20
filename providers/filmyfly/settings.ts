@@ -11,9 +11,9 @@ export const getSettingsSchema = async function ({
       type: "text",
       label: "Custom Domain / Mirror",
       description:
-        "Default: https://filmyfly.kred. Override if blocked or changed (e.g. https://filmyfly.info, https://filmyfly.net)",
-      placeholder: "https://filmyfly.kred",
-      defaultValue: "https://filmyfly.kred",
+        "Default: https://filmyfly.ml. Override if blocked or changed (e.g. https://filmyfly.ee)",
+      placeholder: "https://filmyfly.ml",
+      defaultValue: "https://filmyfly.ml",
     },
   ];
 };

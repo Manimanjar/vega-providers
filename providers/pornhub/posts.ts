@@ -24,7 +24,7 @@ import { groupSeriesPosts } from "../series";
 
 var URLS_ENDPOINT =
   "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
-var DEFAULT_BASE_URL = "https://www.pornhub.com";
+var DEFAULT_BASE_URL = "https://www.pornhub.org";
 var API_BASE_URL = "https://www.pornhub.com/webmasters";
 var memoryCache = { data: null, expiresAt: 0 };
 // Persistent base-URL cache key (kvStore survives sandbox re-evaluation;
@@ -139,26 +139,6 @@ async function getBase(kvStore, axios) {
     } catch (e) {}
   }
 
-  if (axios) {
-    try {
-      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 3600000;
-        var entry = res.data["pornhub"];
-        if (entry && entry.url) {
-          var cleanUrl = entry.url.replace(/\/+$/, "");
-          if (kvStore && typeof kvStore.set === "function") {
-            try {
-              await kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: now + 3600000 }));
-            } catch (e) {}
-          }
-          return cleanUrl;
-        }
-      }
-    } catch (e) {}
-  }
-
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var learned = await kvStore.get("pornhub_learnedDomain");
@@ -166,6 +146,27 @@ async function getBase(kvStore, axios) {
         return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
+  }
+
+  memoryCache.data = { pornhub: { url: DEFAULT_BASE_URL } };
+  memoryCache.expiresAt = now + 300000;
+  if (axios) {
+    axios
+      .get(URLS_ENDPOINT, { timeout: 2500 })
+      .then(function (res) {
+        if (res.data && typeof res.data === "object") {
+          memoryCache.data = res.data;
+          memoryCache.expiresAt = Date.now() + 3600000;
+          var entry = res.data["pornhub"];
+          if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
+            var cleanUrl = String(entry.url).replace(/\/+$/, "");
+            Promise.resolve(
+              kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: Date.now() + 3600000 }))
+            ).catch(function () {});
+          }
+        }
+      })
+      .catch(function () {});
   }
 
   return DEFAULT_BASE_URL;
@@ -239,7 +240,7 @@ async function searchApi(query, page, opts) {
               var u = new URL(res.request.responseURL);
               var origin = u.origin.replace(/\/+$/, "");
               if (origin && origin.startsWith("http") && origin !== baseUrl && !origin.includes("pornhub.org")) {
-                opts.kvStore.set("pornhub_learnedDomain", origin);
+                Promise.resolve(opts.kvStore.set("pornhub_learnedDomain", origin)).catch(function () {});
               }
             } catch (e) {}
           }
@@ -265,10 +266,10 @@ async function searchApi(query, page, opts) {
         .catch(function (err) {
           if (resolved) return;
           var status = err && err.response && err.response.status;
-          if (!(signal && signal.aborted) && (!status || status >= 500 || status === 429) && attempt < 6) {
+          if (!(signal && signal.aborted) && (!status || status >= 500 || status === 429) && attempt < 2) {
             setTimeout(function () {
               attemptMirror(curBase, attempt + 1);
-            }, 60);
+            }, status === 429 ? 500 : 200);
             return;
           }
           pending--;
@@ -557,6 +558,7 @@ const getPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -650,7 +652,7 @@ const getPostsImpl = async function (params) {
 
     return getPooledCategoryPage({
       kvStore: kvStore,
-      filter: filter,
+      filter: "pornhub_" + filter,
       page: page,
       fetchTermPage: fetchTermPage,
     });
@@ -670,13 +672,15 @@ const getSearchPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
 
   var baseUrl = await getBase(kvStore, axios);
-  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
+  var normQuery = String(searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (!normQuery) return [];
 
   // 3D-only mode: the verified 3D pool (built once, cached 1h).
   // FAST read only (user, 2026-11-18): read3DCache returns the cached
@@ -699,7 +703,7 @@ const getSearchPostsImpl = async function (params) {
     });
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "3d:" + normQuery,
+      query: "pornhub_3d:" + normQuery,
       page: page,
       terms: terms,
       fetchTermPage: function (term, sp) {
@@ -715,7 +719,7 @@ const getSearchPostsImpl = async function (params) {
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: normQuery,
+    query: "pornhub:" + normQuery,
     page: page,
     fetchSitePage: fetchSitePage,
   });

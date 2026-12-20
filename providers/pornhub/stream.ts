@@ -107,8 +107,8 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const { axios, commonHeaders, kvStore } = providerContext;
-  if (!link) return [];
+  const { axios, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !link) return [];
 
   const baseUrl = await getBase(kvStore, axios);
   let pathPart = link;
@@ -177,7 +177,7 @@ export const getStream = async function ({
             try {
               effectiveOrigin = new URL(res.request.responseURL).origin.replace(/\/+$/, "");
               if (effectiveOrigin && effectiveOrigin.startsWith("http") && kvStore) {
-                kvStore.set("pornhub_learnedDomain", effectiveOrigin);
+                Promise.resolve(kvStore.set("pornhub_learnedDomain", effectiveOrigin)).catch(() => {});
               }
             } catch (e) {}
           }
@@ -194,8 +194,8 @@ export const getStream = async function ({
         .catch((err: any) => {
           if (resolved) return;
           const status = err?.response?.status;
-          if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 6) {
-            setTimeout(() => attemptMirror(curBase, attempt + 1), 80);
+          if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 2) {
+            setTimeout(() => attemptMirror(curBase, attempt + 1), status === 429 ? 500 : 200);
             return;
           }
           pending--;

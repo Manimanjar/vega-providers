@@ -17,25 +17,20 @@
   },
   "pornhub": {
     "name": "PornHub",
-    "url": "https://www.pornhub.com",
+    "url": "https://www.pornhub.org",
     "mirrors": [
-      "https://www.pornhub.com",
       "https://www.pornhub.org",
+      "https://www.pornhub.com",
       "https://www.pornhub.net",
       "https://rt.pornhub.com"
     ]
   },
   "filmyfly": {
     "name": "FilmyFly",
-    "url": "https://filmyfly.haus",
+    "url": "https://filmyfly.ml",
     "mirrors": [
-      "https://filmyfly.haus",
-      "https://filmyfly.kred",
-      "https://filmyfly.info",
-      "https://filmyfly.net",
-      "https://filmyfly.ca",
-      "https://filmyfly.ee",
-      "https://filmyfly.io"
+      "https://filmyfly.ml",
+      "https://filmyfly.ee"
     ]
   },
   "faphouse": {
@@ -63,8 +58,7 @@
     "name": "XHamster",
     "url": "https://xhamster.com",
     "mirrors": [
-      "https://xhamster.com",
-      "https://xhamster.desi"
+      "https://xhamster.com"
     ]
   }
 }

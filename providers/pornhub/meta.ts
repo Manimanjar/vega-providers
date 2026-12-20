@@ -137,12 +137,17 @@ async function fetchVideoById(
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "PornHub Video", type: "movie", linkList: [] };
+  }
 
   const baseUrl = await getBase(kvStore, axios);
   const viewkey = extractViewkey(link);
@@ -253,6 +258,7 @@ export const getMeta = async function ({
               Referer: `${curBase}/`,
               Cookie: "platform=pc; bs=0",
             },
+            signal,
             timeout: 3000,
             maxRedirects: 3,
           });

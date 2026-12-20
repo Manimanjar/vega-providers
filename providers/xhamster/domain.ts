@@ -8,7 +8,6 @@ const LEARNED_KEY = "xhamster_learnedDomain";
 
 export const CANDIDATE_MIRRORS = [
   "https://xhamster.com",
-  "https://xhamster.desi",
 ];
 
 let memoryCache = { url: "", expiresAt: 0 };

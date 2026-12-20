@@ -17,7 +17,8 @@ export const getStream = async function ({
   signal: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Stream[]> {
-  const { axios, cheerio, kvStore } = providerContext;
+  const { axios, cheerio, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) return [];
   const streams: Stream[] = [];
 
   try {

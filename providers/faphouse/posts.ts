@@ -5,6 +5,7 @@ import {
   dedupeAcrossPages,
   getPooledCategoryPage,
   getPooledSearchPage,
+  is3DOn,
   keepLongEnough,
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
@@ -204,16 +205,12 @@ const getPostsImpl = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   const { axios, cheerio, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
 
-  let only3D = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      only3D = !!(await kvStore.get("only3D"));
-    } catch (e) {}
-  }
+  const only3D = await is3DOn(kvStore);
 
   const configCat = getConfigCategory(filter);
 
@@ -363,6 +360,7 @@ const getSearchPostsImpl = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   const { axios, cheerio, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
@@ -370,12 +368,7 @@ const getSearchPostsImpl = async function ({
   const query = (searchQuery || "").trim();
   if (!query) return [];
 
-  let only3D = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      only3D = !!(await kvStore.get("only3D"));
-    } catch (e) {}
-  }
+  const only3D = await is3DOn(kvStore);
 
   if (only3D) {
     const terms = THREE_D_KEYWORD_STRINGS.map((kw: string) => `${query} ${kw}`);

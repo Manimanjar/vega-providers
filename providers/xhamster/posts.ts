@@ -2,8 +2,10 @@ import { Post, ProviderContext } from "../types";
 import { getBaseUrl, recordRedirect, rewriteToBase } from "./domain";
 import config from "../categories.config.json";
 import {
+  dedupeAcrossPages,
   getPooledCategoryPage,
   getPooledSearchPage,
+  is3DOn,
   keepLongEnough,
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
@@ -52,12 +54,7 @@ async function getCookieHeader(kvStore: any): Promise<string> {
 }
 
 async function getOnly3D(kvStore: any): Promise<boolean> {
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      return !!(await kvStore.get("only3D"));
-    } catch (e) {}
-  }
-  return false;
+  return is3DOn(kvStore);
 }
 
 /**
@@ -280,6 +277,7 @@ const getPostsImpl = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
+  if (!providerContext || !providerContext.axios) return [];
   const { axios, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
@@ -455,6 +453,7 @@ const getSearchPostsImpl = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Post[]> {
+  if (!providerContext || !providerContext.axios) return [];
   const { axios, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
@@ -495,21 +494,4 @@ export const getSearchPosts = async function (params: {
   return groupSeriesPosts(keepLongEnough(posts || []));
 };
 
-async function dedupeAcrossPages(
-  kvStore: any,
-  key: string,
-  posts: Post[],
-  page: number
-): Promise<Post[]> {
-  if (page === 1) {
-    await saveSeen(kvStore, key, posts.map((x) => x.link));
-    return posts;
-  }
-  const seen = await loadSeen(kvStore, key);
-  const seenSet = new Set(seen);
-  const fresh = posts.filter((x) => !seenSet.has(x.link));
-  if (fresh.length > 0) {
-    await saveSeen(kvStore, key, [...seen, ...fresh.map((x) => x.link)]);
-  }
-  return fresh;
-}
+// Uses shared dedupeAcrossPages from ../threeD (normalized links + 1h TTL).

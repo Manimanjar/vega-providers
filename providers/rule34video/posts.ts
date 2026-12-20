@@ -8,6 +8,7 @@ import {
   intersectWithPool,
   poolTitleSearch,
   poolCategorySearch,
+  primaryTermFor,
   searchTermsFor,
   matchesRelationWords,
   titleMatchesAnyKeyword,
@@ -88,29 +89,6 @@ async function getBase(kvStore, axios) {
     } catch (e) {}
   }
 
-  if (axios) {
-    try {
-      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 3600000;
-        var entry = res.data["rule34video"];
-        if (entry && entry.url) {
-          var cleanEntry = entry.url.replace(/\/+$/, "");
-          if (kvStore && typeof kvStore.set === "function") {
-            try {
-              await kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: now + 3600000 })
-              );
-            } catch (e) {}
-          }
-          return cleanEntry;
-        }
-      }
-    } catch (e) {}
-  }
-
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var learned = await kvStore.get("rule34video_learnedDomain");
@@ -118,6 +96,30 @@ async function getBase(kvStore, axios) {
         return learned.replace(/\/+$/, "");
       }
     } catch (e) {}
+  }
+
+  memoryCache.data = { rule34video: { url: DEFAULT_BASE_URL } };
+  memoryCache.expiresAt = now + 300000;
+  if (axios) {
+    axios
+      .get(URLS_ENDPOINT, { timeout: 2500 })
+      .then(function (res) {
+        if (res.data && typeof res.data === "object") {
+          memoryCache.data = res.data;
+          memoryCache.expiresAt = Date.now() + 3600000;
+          var entry = res.data["rule34video"];
+          if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
+            var cleanEntry = String(entry.url).replace(/\/+$/, "");
+            Promise.resolve(
+              kvStore.set(
+                BASE_CACHE_KEY,
+                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 3600000 })
+              )
+            ).catch(function () {});
+          }
+        }
+      })
+      .catch(function () {});
   }
 
   return DEFAULT_BASE_URL;
@@ -132,7 +134,7 @@ function updateLearnedDomain(res, baseUrl, kvStore) {
       var parsed = new URL(finalUrl);
       var origin = parsed.origin;
       if (origin && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
-        kvStore.set("rule34video_learnedDomain", origin);
+        Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(function () {});
       }
     }
   } catch (e) {}
@@ -714,10 +716,11 @@ const R34_CATEGORY_WORDS = {
   rel_mom: ["mom", "moms", "mother", "mothers", "stepmom", "stepmoms", "stepmother", "stepmothers", "step mom", "step mother", "mommy", "mommies", "mama", "mamas", "maa", "mother and son", "milf", "cousin mom", "cousin mother", "cousin stepmom", "cousin stepmother", "mother-in-law"],
   rel_daughter: ["daughter", "daughters", "stepdaughter", "stepdaughters", "step daughter", "father and daughter", "mother and daughter", "cousin daughter", "cousin stepdaughter", "daughter-in-law", "in laws", "in law", "granddaughter", "granddaughters"],
   rel_father: ["father", "fathers", "dad", "dads", "stepdad", "stepdads", "stepfather", "stepfathers", "step father", "daddy", "daddies", "papa", "paa", "cousin dad", "cousin father", "cousin stepdad", "cousin stepfather", "cousin daddy", "father-in-law"],
-  rel_aunt: ["aunt", "aunts", "auntie", "aunties", "aunty", "aunties", "stepaunt", "stepaunts", "step aunt", "aunt and nephew", "cousin aunt", "cousin auntie", "cousin aunty", "cousin stepaunt"],
+  rel_aunt: ["aunt", "aunts", "auntie", "aunties", "aunty", "stepaunt", "stepaunts", "step aunt", "aunt and nephew", "cousin aunt", "cousin auntie", "cousin aunty", "cousin stepaunt"],
   rel_grandma: ["grandma", "grandmas", "grandmother", "grandmothers", "grand mother", "grand mothers", "granny", "grannies", "grandmama", "step grandma", "step grandmas"],
   rel_grandpa: ["grandpa", "grandpas", "grandfather", "grandfathers", "grand father", "grand fathers", "grandad", "grandads", "grandpapa", "step grandpa", "step grandpas"],
   rel_son: ["son", "sons", "stepson", "stepsons", "step son", "step sons", "grandson", "grandsons"],
+  rel_other: ["uncle", "uncles", "niece", "nieces", "nephew", "nephews", "step uncle", "step nephew", "step niece"],
 };
 
 // (Category word matching lives in threeD.ts as
@@ -860,6 +863,7 @@ const getPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -878,8 +882,7 @@ const getPostsImpl = async function (params) {
     kvStore: kvStore,
   };
   if (await is3DOn(kvStore)) {
-    var threeDPosts = await get3DPostsForFilter(threeDContext, filter, page);
-    if (threeDPosts && threeDPosts.length > 0) return threeDPosts;
+    return (await get3DPostsForFilter(threeDContext, filter, page)) || [];
   }
 
   if (category && category.mode === "keep_existing") {
@@ -929,25 +932,35 @@ const getPostsImpl = async function (params) {
     // consecutive app pages, so every video is eventually shown.
     // fetchTermPage(tp) builds the pool for term-page tp.
     var fetchTermPage = async function (tp) {
-      var tagResults = await Promise.all(
-        tags.map(function (tag) {
-          var cleanTag = encodeURIComponent(String(tag).trim().replace(/\s+/g, "-"));
-          var searchUrl =
-            tp > 1
-              ? baseUrl + "/search/" + cleanTag + "/" + tp + "/"
-              : baseUrl + "/search/" + cleanTag + "/";
-          return parseVideoGrid({
-            url: searchUrl,
-            baseUrl: baseUrl,
-            axios: axios,
-            cheerio: cheerio,
-            commonHeaders: commonHeaders,
-            signal: signal,
-            kvStore: kvStore,
-            requireVideo: true,
+      var tagResults = [];
+      for (var b = 0; b < tags.length; b += 4) {
+        var batch = tags.slice(b, b + 4);
+        var batchRes = await Promise.all(
+          batch.map(function (tag) {
+            var cleanTag = encodeURIComponent(String(tag).trim().replace(/\s+/g, "-"));
+            var searchUrl =
+              tp > 1
+                ? baseUrl + "/search/" + cleanTag + "/" + tp + "/"
+                : baseUrl + "/search/" + cleanTag + "/";
+            return parseVideoGrid({
+              url: searchUrl,
+              baseUrl: baseUrl,
+              axios: axios,
+              cheerio: cheerio,
+              commonHeaders: commonHeaders,
+              signal: signal,
+              kvStore: kvStore,
+              requireVideo: true,
+            });
+          })
+        );
+        for (var bi = 0; bi < batchRes.length; bi++) tagResults.push(batchRes[bi]);
+        if (b + 4 < tags.length) {
+          await new Promise(function (r) {
+            setTimeout(r, 120);
           });
-        })
-      );
+        }
+      }
       // Sort the merged list alphabetically (interleaving alone would
       // scatter parts of the same clip again). No cap here — the pool
       // cache slices it into 60-video app pages.
@@ -959,7 +972,7 @@ const getPostsImpl = async function (params) {
     };
     return getPooledCategoryPage({
       kvStore: kvStore,
-      filter: filter,
+      filter: "rule34video_" + filter,
       page: page,
       fetchTermPage: fetchTermPage,
     });
@@ -1017,7 +1030,7 @@ const getPostsImpl = async function (params) {
 };
 
 var R34_ALBUMS_KV_KEY = "r34_albums";
-var R34_ALBUMS_MAX = 60;
+var R34_ALBUMS_MAX = 120;
 var R34_ALBUM_RULES = [
   { id: "compilation", label: "Compilation", sortNatural: false, re: /(?:^|[^a-z0-9])compilations?(?:$|[^a-z0-9])/i },
   { id: "collection", label: "Collection", sortNatural: false, re: /(?:^|[^a-z0-9])collections?(?:$|[^a-z0-9])/i },
@@ -1030,6 +1043,7 @@ var GENERIC_PREFIX_WORDS = {
   "big": 1, "huge": 1, "real": 1, "step": 1, "my": 1, "the": 1, "a": 1, "an": 1,
   "pov": 1, "futa": 1, "milf": 1, "teen": 1, "blonde": 1, "brunette": 1, "asian": 1,
   "ebony": 1, "anal": 1, "oral": 1, "hardcore": 1, "rough": 1, "sweet": 1, "little": 1,
+  "part": 1, "episode": 1, "ep": 1, "vol": 1, "volume": 1, "chapter": 1, "compilation": 1, "collection": 1,
 };
 
 function r34AlbumKey(link) {
@@ -1258,6 +1272,7 @@ const getSearchPostsImpl = async function (params) {
   var signal = params.signal;
   var providerContext = params.providerContext;
 
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -1266,8 +1281,10 @@ const getSearchPostsImpl = async function (params) {
   var baseUrl = await getBase(kvStore, axios);
   // Normalized query is the pool's key: same search = same pool, so
   // scrolling reuses the cached results instead of re-fetching.
-  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
-  var cleanQuery = encodeURIComponent(searchQuery.trim().replace(/\s+/g, "-"));
+  var rawQ = String(searchQuery || "").trim();
+  if (!rawQ) return [];
+  var normQuery = rawQ.toLowerCase().replace(/\s+/g, " ");
+  var cleanQuery = encodeURIComponent(rawQ.replace(/\s+/g, "-"));
 
   var threeDOn = await is3DOn(kvStore);
 
@@ -1277,7 +1294,7 @@ const getSearchPostsImpl = async function (params) {
     });
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "3d:" + normQuery,
+      query: "r34_3d:" + normQuery,
       page: page,
       terms: terms,
       fetchTermPage: function (term, sp) {
@@ -1320,7 +1337,7 @@ const getSearchPostsImpl = async function (params) {
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: normQuery,
+    query: "r34:" + normQuery,
     page: page,
     fetchSitePage: fetchSitePage,
   });

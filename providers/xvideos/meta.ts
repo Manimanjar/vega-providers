@@ -55,6 +55,7 @@ function raceMirrors(
   pathPart: string,
   axios: any,
   commonHeaders: any,
+  signal?: AbortSignal,
   maxAttemptsPerMirror = 3
 ): Promise<{ html: string; workingBase: string; effectiveUrl: string } | null> {
   return new Promise((resolve) => {
@@ -78,6 +79,7 @@ function raceMirrors(
             Accept:
               "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           },
+          signal,
           timeout: 4500,
           maxRedirects: 5,
         })
@@ -130,12 +132,17 @@ function parseDurationSeconds(text: string): number {
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "XVideos Video", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBase(kvStore, axios);
 
   let pathPart = link || "";
@@ -160,10 +167,10 @@ export const getMeta = async function ({
   let effectiveUrl = `${baseUrl}${pathPart}`;
 
   try {
-    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
+    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
     if (!winner) {
       // One fast retry wave if all mirrors had a transient blip
-      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
+      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
     }
     if (!winner) {
       throw new Error("No HTML returned from any XVideos mirror");
@@ -173,7 +180,7 @@ export const getMeta = async function ({
     effectiveUrl = winner.effectiveUrl;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        kvStore.set("xvideos_learnedDomain", workingBase);
+        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {});
       } catch (e) {}
     }
 

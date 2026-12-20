@@ -48,9 +48,10 @@ const server = http.createServer((req, res) => {
     }
   }
 
-  // Direct file check under root
-  const directPath = path.join(ROOT_DIR, pathname.replace(/^\//, ""));
-  if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
+  // Direct file check under root (path traversal guarded)
+  const safeDirectRel = path.normalize(pathname.replace(/^\//, "")).replace(/^(\.\.[\/\\])+/, "");
+  const directPath = path.join(ROOT_DIR, safeDirectRel);
+  if (directPath.startsWith(ROOT_DIR + path.sep) && fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
     fs.createReadStream(directPath).pipe(res);
     return;

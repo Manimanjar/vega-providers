@@ -19,7 +19,8 @@ async function parseLinkmakePage(
   axios: any,
   cheerio: any,
   isSeries: boolean,
-  referer?: string
+  referer?: string,
+  signal?: AbortSignal
 ): Promise<LinkListGroup[]> {
   try {
     const res = await axios.get(linkmakeUrl, {
@@ -28,6 +29,7 @@ async function parseLinkmakePage(
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Referer: referer || "https://linkmake.in/",
       },
+      signal,
       timeout: 10000,
     });
 
@@ -129,12 +131,17 @@ async function parseLinkmakePage(
 
 export const getMeta = async function ({
   link,
+  signal,
   providerContext,
 }: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "Movie", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBaseUrl(kvStore, axios);
   const movieUrl = link.startsWith("http")
     ? link
@@ -148,6 +155,7 @@ export const getMeta = async function ({
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Referer: `${baseUrl}/`,
       },
+      signal,
       timeout: 12000,
     });
 
@@ -213,15 +221,15 @@ export const getMeta = async function ({
 
     const linkList: LinkListGroup[] = [];
 
-    // Follow each link protector / download URL to extract actual video links
-    for (const dl of downloadPageUrls) {
-      if (dl.url.includes("linkmake.in")) {
-        const groups = await parseLinkmakePage(dl.url, axios, cheerio, isSeries, movieUrl);
-        if (groups.length > 0) {
-          linkList.push(...groups);
-        } else {
-          // Fallback if linkmake page failed to load
-          linkList.push({
+    // Follow link protectors in parallel (avoid 30s+ sequential stalls)
+    const resolvedLists = await Promise.all(
+      downloadPageUrls.slice(0, 12).map(async (dl) => {
+        if (dl.url.includes("linkmake.in")) {
+          const groups = await parseLinkmakePage(dl.url, axios, cheerio, isSeries, movieUrl, signal);
+          if (groups.length > 0) return groups;
+        }
+        return [
+          {
             title: dl.title,
             directLinks: [
               {
@@ -230,21 +238,12 @@ export const getMeta = async function ({
                 type: "movie",
               },
             ],
-          });
-        }
-      } else {
-        // Direct download link already on page
-        linkList.push({
-          title: dl.title,
-          directLinks: [
-            {
-              title: dl.title,
-              link: dl.url,
-              type: "movie",
-            },
-          ],
-        });
-      }
+          },
+        ];
+      })
+    );
+    for (const list of resolvedLists) {
+      linkList.push(...list);
     }
 
     // Safety fallback: if no download buttons found, point to movieUrl itself

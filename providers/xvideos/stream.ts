@@ -128,7 +128,8 @@ export const getStream = async function ({
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
-  const { axios, commonHeaders, kvStore } = providerContext;
+  const { axios, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !link) return [];
   const baseUrl = await getBase(kvStore, axios);
 
   let pathPart = link || "";
@@ -167,7 +168,7 @@ export const getStream = async function ({
     const { html, workingBase } = winner;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        kvStore.set("xvideos_learnedDomain", workingBase);
+        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {});
       } catch (e) {}
     }
 
