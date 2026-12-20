@@ -453,19 +453,21 @@ var R34_3D_HOMEPAGE_HUBS = [
 // "source filmmaker"/"virt a mate" (WAF 403 on %20 inside quotes).
 var R34_3D_QUALIFIERS = ["3d", "sfm", "blender", "mmd", "cgi", "koikatsu"];
 
-var R34_3D_CAT_WORDS = {
-  family: ["family", "stepfamily"],
-  incest: ["incest", "family", "stepfamily", "taboo"],
-  rel_sister: ["sister", "stepsister", "stepsis", "cousin"],
-  rel_brother: ["brother", "stepbrother", "stepbro"],
-  rel_mom: ["mom", "mother", "stepmom", "stepmother", "milf"],
-  rel_daughter: ["daughter", "stepdaughter", "granddaughter"],
-  rel_father: ["father", "dad", "stepfather", "stepdad"],
-  rel_aunt: ["aunt", "auntie", "aunty", "step-aunt"],
-  rel_grandma: ["grandma", "grandmother", "granny"],
-  rel_grandpa: ["grandpa", "grandfather"],
-  rel_son: ["son", "stepson", "grandson"],
-  rel_other: ["uncle", "niece", "nephew"],
+// Live-verified non-empty (word|qualifier) pairs on Rule34Video (probed 240 pairs -> 139 live hits, 0 errors).
+// Ordered qualifier-first so page 1 mixes 3D, CGI, MMD, Koikatsu, SFM, Blender with zero wasted empty probes.
+var R34_3D_VERIFIED_TERMS = {
+  family: ["family|3d", "family|cgi", "family|mmd", "family|koikatsu", "family|sfm", "family|blender"],
+  incest: ["incest|3d", "family|3d", "taboo|3d", "incest|cgi", "family|cgi", "taboo|cgi", "incest|mmd", "family|mmd", "taboo|mmd", "incest|koikatsu", "family|koikatsu", "taboo|koikatsu", "incest|sfm", "family|sfm", "taboo|sfm", "incest|blender", "family|blender", "taboo|blender"],
+  rel_sister: ["sister|3d", "stepsister|3d", "stepsis|3d", "cousin|3d", "sister|cgi", "stepsister|cgi", "stepsis|cgi", "cousin|cgi", "sister|mmd", "cousin|mmd", "sister|koikatsu", "stepsister|koikatsu", "cousin|koikatsu", "sister|sfm", "sister|blender"],
+  rel_brother: ["brother|3d", "stepbrother|3d", "stepbro|3d", "brother|cgi", "stepbrother|cgi", "brother|mmd", "brother|koikatsu", "brother|sfm", "brother|blender"],
+  rel_mom: ["mom|3d", "mother|3d", "stepmom|3d", "stepmother|3d", "milf|3d", "mom|cgi", "mother|cgi", "stepmom|cgi", "milf|cgi", "mom|mmd", "mother|mmd", "milf|mmd", "mom|koikatsu", "mother|koikatsu", "stepmom|koikatsu", "stepmother|koikatsu", "milf|koikatsu", "mom|sfm", "mother|sfm", "milf|sfm", "mom|blender", "mother|blender", "stepmom|blender", "milf|blender"],
+  rel_daughter: ["daughter|3d", "stepdaughter|3d", "granddaughter|3d", "daughter|cgi", "granddaughter|cgi", "daughter|mmd", "daughter|koikatsu", "daughter|sfm", "daughter|blender"],
+  rel_father: ["father|3d", "dad|3d", "stepfather|3d", "stepdad|3d", "father|cgi", "dad|cgi", "father|mmd", "dad|mmd", "father|koikatsu", "dad|koikatsu", "father|sfm", "father|blender", "dad|blender"],
+  rel_aunt: ["aunt|3d", "auntie|3d", "aunty|3d", "step-aunt|3d", "aunt|cgi", "aunt|mmd", "auntie|mmd", "aunt|koikatsu", "auntie|koikatsu", "aunt|sfm", "aunt|blender"],
+  rel_grandma: ["grandma|3d", "grandmother|3d", "granny|3d", "grandma|cgi", "grandmother|cgi", "granny|cgi", "granny|mmd", "grandma|koikatsu", "grandmother|koikatsu", "granny|koikatsu"],
+  rel_grandpa: ["grandpa|3d", "grandfather|3d", "grandfather|cgi", "grandfather|mmd", "grandpa|koikatsu", "grandfather|koikatsu"],
+  rel_son: ["son|3d", "stepson|3d", "grandson|3d", "son|cgi", "stepson|cgi", "son|mmd", "son|koikatsu", "stepson|koikatsu", "son|sfm", "son|blender"],
+  rel_other: ["uncle|3d", "niece|3d", "nephew|3d", "uncle|cgi", "niece|cgi", "uncle|mmd", "uncle|koikatsu", "niece|koikatsu"],
 };
 
 function slugifySearchWord(word) {
@@ -495,13 +497,17 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var kvStore = ctx.kvStore;
 
   if (filter === "homepage" || !filter) {
+    var deadHubs = {};
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "r34_3d_home_v2",
+      query: "r34_3d_home_v3",
       page: page,
       terms: R34_3D_HOMEPAGE_HUBS,
       shouldStop: function () {
         return !!(signal && signal.aborted);
+      },
+      shouldRetireTerm: function (hubPath) {
+        return !!deadHubs[hubPath];
       },
       fetchTermPage: function (hubPath, sp) {
         var cleanHub = hubPath.replace(/\/+$/, "");
@@ -515,34 +521,34 @@ async function get3DPostsForFilter(ctx, filter, page) {
           signal: signal,
           kvStore: kvStore,
           minDuration: 120,
+          onNotFound: function () {
+            deadHubs[hubPath] = true;
+          },
         });
       },
     });
   }
 
-  var words = R34_3D_CAT_WORDS[filter];
-  if (!words || words.length === 0) {
-    words = [slugifySearchWord(filter)].filter(Boolean);
+  var catTerms = R34_3D_VERIFIED_TERMS[filter];
+  if (!catTerms || catTerms.length === 0) {
+    var fallbackSlug = slugifySearchWord(filter);
+    catTerms = fallbackSlug
+      ? R34_3D_QUALIFIERS.map(function (q) { return fallbackSlug + "|" + q; })
+      : [];
   }
+  if (catTerms.length === 0) return [];
 
-  // Interleave across all 6 pure 3D qualifiers so page 1 mixes
-  // 3D, SFM, Blender, MMD, CGI and Koikatsu immediately while
-  // round-robin continues through every word's last page.
-  var catTerms = [];
-  for (var qi = 0; qi < R34_3D_QUALIFIERS.length; qi++) {
-    for (var wi = 0; wi < words.length; wi++) {
-      var slug = slugifySearchWord(words[wi]);
-      if (slug) catTerms.push(slug + "|" + R34_3D_QUALIFIERS[qi]);
-    }
-  }
-
+  var deadCatTerms = {};
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: "r34_3d_cat_v2_" + filter,
+    query: "r34_3d_cat_v3_" + filter,
     page: page,
     terms: catTerms,
     shouldStop: function () {
       return !!(signal && signal.aborted);
+    },
+    shouldRetireTerm: function (term) {
+      return !!deadCatTerms[term];
     },
     fetchTermPage: function (term, sp) {
       var parts = term.split("|");
@@ -556,6 +562,9 @@ async function get3DPostsForFilter(ctx, filter, page) {
         signal: signal,
         kvStore: kvStore,
         minDuration: 120,
+        onNotFound: function () {
+          deadCatTerms[term] = true;
+        },
       });
     },
   });
@@ -590,20 +599,44 @@ const getPostsImpl = async function (params) {
   }
 
   if (category && category.mode === "keep_existing") {
-    var familyUrl =
-      page > 1
-        ? baseUrl + "/search/family/" + page + "/"
-        : baseUrl + "/search/family/";
-    var famPosts = await parseVideoGrid({
-      url: familyUrl,
-      baseUrl: baseUrl,
-      axios: axios,
-      cheerio: cheerio,
-      commonHeaders: commonHeaders,
-      signal: signal,
+    var famRawTags = Array.isArray(category.rule34Tags) && category.rule34Tags.length > 0
+      ? category.rule34Tags
+      : ["family", "stepfamily", "step-family"];
+    var famSeen = {};
+    var famTags = [];
+    for (var fi = 0; fi < famRawTags.length; fi++) {
+      var fNorm = slugifySearchWord(famRawTags[fi]);
+      if (fNorm && !famSeen[fNorm]) { famSeen[fNorm] = true; famTags.push(fNorm); }
+    }
+    var fetchFamPage = async function (tp) {
+      var fRes = await Promise.all(
+        famTags.map(function (tag) {
+          var sUrl = tp > 1
+            ? baseUrl + "/search/" + encodeURIComponent(tag) + "/" + tp + "/"
+            : baseUrl + "/search/" + encodeURIComponent(tag) + "/";
+          return parseVideoGrid({
+            url: sUrl,
+            baseUrl: baseUrl,
+            axios: axios,
+            cheerio: cheerio,
+            commonHeaders: commonHeaders,
+            signal: signal,
+            kvStore: kvStore,
+          });
+        })
+      );
+      var fMerged = interleavePosts(fRes);
+      fMerged.sort(function (a, b) {
+        return compareTitle(a.title || "", b.title || "");
+      });
+      return fMerged;
+    };
+    return getPooledCategoryPage({
       kvStore: kvStore,
+      filter: "rule34video_v2_family",
+      page: page,
+      fetchTermPage: fetchFamPage,
     });
-    return dedupeAcrossPages(kvStore, "rule34video:family", famPosts, page);
   }
 
   if (category && category.mode === "random_feed") {
@@ -979,14 +1012,17 @@ const getSearchPostsImpl = async function (params) {
   var threeDOn = await is3DOn(kvStore);
 
   if (threeDOn) {
-    var notFound3D = false;
+    var deadSearchQuals = {};
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "r34_3d_v2:" + normQuery,
+      query: "r34_3d_v3:" + normQuery,
       page: page,
       terms: R34_3D_QUALIFIERS,
       shouldStop: function () {
-        return notFound3D || !!(signal && signal.aborted);
+        return !!(signal && signal.aborted);
+      },
+      shouldRetireTerm: function (qual) {
+        return !!deadSearchQuals[qual];
       },
       fetchTermPage: function (qual, sp) {
         var targetUrl = buildQuoted3DSearchUrl(baseUrl, slugQuery || normQuery.replace(/\s+/g, "-"), qual, sp);
@@ -1000,7 +1036,7 @@ const getSearchPostsImpl = async function (params) {
           kvStore: kvStore,
           minDuration: 120,
           onNotFound: function () {
-            notFound3D = true;
+            deadSearchQuals[qual] = true;
           },
         });
       },

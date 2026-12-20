@@ -326,6 +326,7 @@ export async function getPooledSearchPage(opts) {
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
   var shouldStop = opts.shouldStop;
+  var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
@@ -407,7 +408,11 @@ export async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
+        var retireNow =
+          pagePosts.length === 0 &&
+          typeof shouldRetireTerm === "function" &&
+          shouldRetireTerm(currentTerm, reqPage);
+        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function (r) {
               setTimeout(r, 400);
@@ -416,14 +421,18 @@ export async function getPooledSearchPage(opts) {
           } catch (e) {
             pagePosts = [];
           }
+          retireNow =
+            pagePosts.length === 0 &&
+            typeof shouldRetireTerm === "function" &&
+            shouldRetireTerm(currentTerm, reqPage);
         }
         if (typeof shouldStop === "function" && shouldStop()) break;
         termPages[activeIdx] = reqPage + 1;
         curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
           termEmpty[activeIdx]++;
-          // If page 1 is still empty after retry, there is no page 2 — retire term immediately.
-          if (reqPage === 1 || termEmpty[activeIdx] >= 2) {
+          // Retire immediately on 404/retired signal, empty page 1 after retry, or 2 consecutive empties.
+          if (retireNow || reqPage === 1 || termEmpty[activeIdx] >= 2) {
             termDone[activeIdx] = true;
             emptyTermStreak++;
             if (pool.length === 0 && emptyTermStreak >= 4) break;
