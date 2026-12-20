@@ -340,19 +340,29 @@ export async function getPooledSearchPage(opts) {
     var fetchedPages = 0;
     var curTermIdx = 0;
     var curTermPage = 1;
+    var termPages = null;
+    var termEmpty = null;
+    var termDup = null;
+    var termDone = null;
     var nextStart = 0;
+    var useTerms = Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function";
     if (
       loaded &&
       loaded.meta &&
       loaded.meta.ts &&
       now - loaded.meta.ts < SEARCH_POOL_TTL_MS &&
-      Array.isArray(loaded.posts)
+      Array.isArray(loaded.posts) &&
+      (!useTerms || loaded.meta.rr === 1)
     ) {
       cached = loaded.meta;
       pool = loaded.posts;
       fetchedPages = loaded.meta.fetchedPages || 0;
       curTermIdx = typeof loaded.meta.curTermIdx === "number" ? loaded.meta.curTermIdx : 0;
       curTermPage = typeof loaded.meta.curTermPage === "number" ? loaded.meta.curTermPage : 1;
+      termPages = Array.isArray(loaded.meta.termPages) ? loaded.meta.termPages.slice() : null;
+      termEmpty = Array.isArray(loaded.meta.termEmpty) ? loaded.meta.termEmpty.slice() : null;
+      termDup = Array.isArray(loaded.meta.termDup) ? loaded.meta.termDup.slice() : null;
+      termDone = Array.isArray(loaded.meta.termDone) ? loaded.meta.termDone.slice() : null;
       nextStart = loaded.meta.nextStart || 0;
     }
     // 3D pool matches go first (verified 3D, most relevant in 3D mode)
@@ -364,16 +374,36 @@ export async function getPooledSearchPage(opts) {
     // There is NO premature cut-off: pagination continues until the site genuinely
     // runs out of results (empty response repeated with retry).
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
-    if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
-      var emptyStreak = 0;
+    if (useTerms) {
+      var nTerms = terms.length;
+      if (!termPages || termPages.length !== nTerms) {
+        termPages = []; termEmpty = []; termDup = []; termDone = [];
+        for (var ti = 0; ti < nTerms; ti++) {
+          termPages.push(1);
+          termEmpty.push(0);
+          termDup.push(0);
+          termDone.push(false);
+        }
+        curTermIdx = 0;
+      }
       var emptyTermStreak = 0;
-      var dupStreak = 0;
-      while (pool.length < wantEnd && curTermIdx < terms.length) {
+      while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
-        var currentTerm = terms[curTermIdx];
+        // Find next active term round-robin starting at curTermIdx
+        var activeIdx = -1;
+        for (var step = 0; step < nTerms; step++) {
+          var cand = (curTermIdx + step) % nTerms;
+          if (!termDone[cand]) {
+            activeIdx = cand;
+            break;
+          }
+        }
+        if (activeIdx === -1) break; // Every keyword reached its very last page
+        var currentTerm = terms[activeIdx];
+        var reqPage = termPages[activeIdx];
         var pagePosts = [];
         try {
-          pagePosts = (await fetchTermPage(currentTerm, curTermPage)) || [];
+          pagePosts = (await fetchTermPage(currentTerm, reqPage)) || [];
         } catch (e) {
           pagePosts = [];
         }
@@ -382,43 +412,34 @@ export async function getPooledSearchPage(opts) {
             await new Promise(function (r) {
               setTimeout(r, 400);
             });
-            pagePosts = (await fetchTermPage(currentTerm, curTermPage)) || [];
+            pagePosts = (await fetchTermPage(currentTerm, reqPage)) || [];
           } catch (e) {
             pagePosts = [];
           }
         }
         if (typeof shouldStop === "function" && shouldStop()) break;
+        termPages[activeIdx] = reqPage + 1;
+        curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
-          emptyStreak++;
-          if (emptyStreak >= 2) {
-            // Reached last page of this keyword; move to next keyword
-            emptyStreak = 0;
+          termEmpty[activeIdx]++;
+          if (termEmpty[activeIdx] >= 2) {
+            termDone[activeIdx] = true;
             emptyTermStreak++;
-            curTermIdx++;
-            curTermPage = 1;
-            dupStreak = 0;
             if (pool.length === 0 && emptyTermStreak >= 4) break;
-            continue;
-          } else {
-            curTermPage++;
-            continue;
           }
+          continue;
         }
-        emptyStreak = 0;
+        termEmpty[activeIdx] = 0;
         emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
-        curTermPage++;
         if (pool.length === before) {
-          dupStreak++;
-          if (dupStreak >= 8) {
-            // Loop guard for repeating identical pages: advance to next keyword
-            dupStreak = 0;
-            curTermIdx++;
-            curTermPage = 1;
+          termDup[activeIdx]++;
+          if (termDup[activeIdx] >= 8) {
+            termDone[activeIdx] = true;
           }
         } else {
-          dupStreak = 0;
+          termDup[activeIdx] = 0;
         }
       }
     } else if (typeof fetchSitePage === "function") {
@@ -487,9 +508,14 @@ export async function getPooledSearchPage(opts) {
     }
     // Chunked save: posts go into 500-post chunks, meta into base key
     await writeChunkedPool(kvStore, key, pool, {
+      rr: useTerms ? 1 : 0,
       fetchedPages: fetchedPages,
       curTermIdx: curTermIdx,
       curTermPage: curTermPage,
+      termPages: termPages,
+      termEmpty: termEmpty,
+      termDup: termDup,
+      termDone: termDone,
       nextStart: nextStart,
       pageStarts: pageStarts,
       pageEnds: pageEnds,

@@ -486,7 +486,7 @@ async function get3DPostsForFilter(ctx, filter, page) {
     }
     return getPooledSearchPage({
       kvStore: kvStore,
-      query: "xvideos_3d_home_v2",
+      query: "xvideos_3d_home_v3",
       page: page,
       terms: homeTerms,
       shouldStop: function () { return Boolean(signal && signal.aborted); },
@@ -521,28 +521,37 @@ async function get3DPostsForFilter(ctx, filter, page) {
     queries = [filter.replace(/^rel_/, "")];
   }
 
-  // Round-robin: outer loop = 3D qualifier, inner loop = category query
-  // so page 1+ blend real 3D, animation, SFM, gameplay, walkthrough,
-  // cartoon, hentai, Source Filmmaker, and Virt-A-Mate matches even when
-  // titles contain no literal "3d" word.
+  // Priority interleaving: lead with the top 3 distinct category queries across
+  // ALL 9 live-verified 3D qualifiers so page 1+ immediately mix 3d, animation,
+  // sfm, gameplay, walkthrough, cartoon, hentai, source filmmaker & virt a mate
+  // (even when titles lack "3d"), then continue through every remaining query
+  // and qualifier until each reaches its very last page.
   var catTerms = [];
   var seenCatTerms = {};
+  var pushTerm = function (q, qual) {
+    var cleanQ = String(q || "").replace(/\+/g, " ").trim();
+    if (!cleanQ) return;
+    var combined = cleanQ + " " + qual;
+    if (!seenCatTerms[combined]) {
+      seenCatTerms[combined] = true;
+      catTerms.push(combined);
+    }
+  };
+  var headQueries = queries.slice(0, 3);
+  for (var qi0 = 0; qi0 < headQueries.length; qi0++) {
+    for (var ki0 = 0; ki0 < XV_3D_CAT_QUALIFIERS.length; ki0++) {
+      pushTerm(headQueries[qi0], XV_3D_CAT_QUALIFIERS[ki0]);
+    }
+  }
   for (var ki = 0; ki < XV_3D_CAT_QUALIFIERS.length; ki++) {
-    var qual = XV_3D_CAT_QUALIFIERS[ki];
-    for (var qi = 0; qi < queries.length; qi++) {
-      var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
-      if (!rawQ) continue;
-      var combined = rawQ + " " + qual;
-      if (!seenCatTerms[combined]) {
-        seenCatTerms[combined] = true;
-        catTerms.push(combined);
-      }
+    for (var qi = 3; qi < queries.length; qi++) {
+      pushTerm(queries[qi], XV_3D_CAT_QUALIFIERS[ki]);
     }
   }
 
   return getPooledSearchPage({
     kvStore: kvStore,
-    query: "xvideos_3d_cat_v2_" + filter,
+    query: "xvideos_3d_cat_v3_" + filter,
     page: page,
     terms: catTerms,
     shouldStop: function () { return Boolean(signal && signal.aborted); },
