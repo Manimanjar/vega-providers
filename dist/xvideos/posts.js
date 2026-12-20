@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.10
+// @vega-version 2.4.11
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -677,7 +677,7 @@ async function getPooledSearchPage(opts) {
     var start;
     var end;
     if (isFirstServe) {
-      start = nextStart > 0 ? nextStart : (page - 1) * PAGE;
+      start = (page - 1) * PAGE;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -1189,6 +1189,126 @@ function formatDuration(totalSeconds) {
   var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
   return (h > 0 ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 }
+function decodeHtmlEntities(input) {
+  var named = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    iexcl: "\xA1",
+    cent: "\xA2",
+    pound: "\xA3",
+    copy: "\xA9",
+    laquo: "\xAB",
+    reg: "\xAE",
+    deg: "\xB0",
+    plusmn: "\xB1",
+    acute: "\xB4",
+    micro: "\xB5",
+    middot: "\xB7",
+    raquo: "\xBB",
+    frac14: "\xBC",
+    frac12: "\xBD",
+    frac34: "\xBE",
+    iquest: "\xBF",
+    times: "\xD7",
+    divide: "\xF7",
+    Agrave: "\xC0",
+    Aacute: "\xC1",
+    Acirc: "\xC2",
+    Atilde: "\xC3",
+    Auml: "\xC4",
+    Aring: "\xC5",
+    AElig: "\xC6",
+    Ccedil: "\xC7",
+    Egrave: "\xC8",
+    Eacute: "\xC9",
+    Ecirc: "\xCA",
+    Euml: "\xCB",
+    Igrave: "\xCC",
+    Iacute: "\xCD",
+    Icirc: "\xCE",
+    Iuml: "\xCF",
+    ETH: "\xD0",
+    Ntilde: "\xD1",
+    Ograve: "\xD2",
+    Oacute: "\xD3",
+    Ocirc: "\xD4",
+    Otilde: "\xD5",
+    Ouml: "\xD6",
+    Oslash: "\xD8",
+    Ugrave: "\xD9",
+    Uacute: "\xDA",
+    Ucirc: "\xDB",
+    Uuml: "\xDC",
+    Yacute: "\xDD",
+    THORN: "\xDE",
+    szlig: "\xDF",
+    agrave: "\xE0",
+    aacute: "\xE1",
+    acirc: "\xE2",
+    atilde: "\xE3",
+    auml: "\xE4",
+    aring: "\xE5",
+    aelig: "\xE6",
+    ccedil: "\xE7",
+    egrave: "\xE8",
+    eacute: "\xE9",
+    ecirc: "\xEA",
+    euml: "\xEB",
+    igrave: "\xEC",
+    iacute: "\xED",
+    icirc: "\xEE",
+    iuml: "\xEF",
+    eth: "\xF0",
+    ntilde: "\xF1",
+    ograve: "\xF2",
+    oacute: "\xF3",
+    ocirc: "\xF4",
+    otilde: "\xF5",
+    ouml: "\xF6",
+    oslash: "\xF8",
+    ugrave: "\xF9",
+    uacute: "\xFA",
+    ucirc: "\xFB",
+    uuml: "\xFC",
+    yacute: "\xFD",
+    thorn: "\xFE",
+    yuml: "\xFF",
+    OElig: "\u0152",
+    oelig: "\u0153",
+    Scaron: "\u0160",
+    scaron: "\u0161",
+    Yuml: "\u0178",
+    ensp: " ",
+    emsp: " ",
+    thinsp: " ",
+    ndash: "\u2013",
+    mdash: "\u2014",
+    lsquo: "\u2018",
+    rsquo: "\u2019",
+    sbquo: "\u201A",
+    ldquo: "\u201C",
+    rdquo: "\u201D",
+    bdquo: "\u201E",
+    hellip: "\u2026",
+    bull: "\u2022",
+    prime: "\u2032",
+    Prime: "\u2033",
+    euro: "\u20AC",
+    trade: "\u2122",
+    hearts: "\u2665"
+  };
+  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, function(full, ent) {
+    if (ent[0] === "#") {
+      var code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      return isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+    }
+    return named[ent] !== void 0 ? named[ent] : named[ent.toLowerCase()] !== void 0 ? named[ent.toLowerCase()] : full;
+  });
+}
 function normalizeXvideosThumb(raw) {
   var url = String(raw || "").trim();
   if (!url) return "";
@@ -1431,6 +1551,7 @@ async function parseVideoGrid(options) {
         var slug = parts[parts.length - 1] || "";
         rawTitle = decodeURIComponent(slug.replace(/[_-]+/g, " "));
       }
+      rawTitle = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
       var idMatch = rawHref.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
       var videoId = idMatch ? idMatch[1] || idMatch[2] : rawHref;
       if (seenVideoIds.has(videoId)) {
@@ -1502,6 +1623,9 @@ async function get3DPostsForFilter(ctx, filter, page) {
       query: "xvideos_3d_home",
       page,
       terms: THREE_D_KEYWORD_STRINGS,
+      shouldStop: function() {
+        return Boolean(signal && signal.aborted);
+      },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
         var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -1535,6 +1659,9 @@ async function get3DPostsForFilter(ctx, filter, page) {
     query: "xvideos_3d_cat_" + filter,
     page,
     terms: catTerms,
+    shouldStop: function() {
+      return Boolean(signal && signal.aborted);
+    },
     fetchTermPage: function(term, sp) {
       var pageIndex = Math.max(0, sp - 1);
       var targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -1712,13 +1839,14 @@ var getSearchPostsImpl = async function(params) {
     var terms = THREE_D_KEYWORD_STRINGS.map(function(kw) {
       return normQuery + " " + kw;
     });
+    var hit3DNotFound = false;
     return getPooledSearchPage({
       kvStore,
       query: "xvideos_3d:" + normQuery,
       page,
       terms,
       shouldStop: function() {
-        return Boolean(signal && signal.aborted);
+        return hit3DNotFound || Boolean(signal && signal.aborted);
       },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
@@ -1730,7 +1858,10 @@ var getSearchPostsImpl = async function(params) {
           cheerio,
           commonHeaders,
           signal,
-          kvStore
+          kvStore,
+          onNotFound: function() {
+            hit3DNotFound = true;
+          }
         });
       }
     });

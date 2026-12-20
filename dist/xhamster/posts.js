@@ -769,7 +769,7 @@ async function getPooledSearchPage(opts) {
     var start;
     var end;
     if (isFirstServe) {
-      start = nextStart > 0 ? nextStart : (page - 1) * PAGE;
+      start = (page - 1) * PAGE;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
