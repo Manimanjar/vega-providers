@@ -727,7 +727,7 @@ async function getPooledSearchPage(opts) {
         curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
           termEmpty[activeIdx]++;
-          if (termEmpty[activeIdx] >= 2) {
+          if (reqPage === 1 || termEmpty[activeIdx] >= 2) {
             termDone[activeIdx] = true;
             emptyTermStreak++;
             if (pool.length === 0 && emptyTermStreak >= 4) break;
