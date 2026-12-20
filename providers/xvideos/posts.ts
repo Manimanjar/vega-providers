@@ -262,6 +262,7 @@ async function parseVideoGrid(options) {
           var code = e && e.code;
           if (status === 404 || status === 410) {
             notFound = true;
+            if (typeof options.onNotFound === "function") options.onNotFound();
             break;
           }
           if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
@@ -376,7 +377,10 @@ async function parseVideoGrid(options) {
     });
     return posts;
   } catch (err) {
-    console.error("XVideos posts error:", err && err.message ? err.message : err);
+    var errSt = err && err.response && err.response.status;
+    if (errSt !== 404 && errSt !== 410) {
+      console.error("XVideos posts error:", err && err.message ? err.message : err);
+    }
     return [];
   }
 }
@@ -671,6 +675,7 @@ const getSearchPostsImpl = async function (params) {
       query: "xvideos_3d:" + normQuery,
       page: page,
       terms: terms,
+      shouldStop: function () { return Boolean(signal && signal.aborted); },
       fetchTermPage: function (term, sp) {
         var pageIndex = Math.max(0, sp - 1);
         var targetUrl =
@@ -688,7 +693,9 @@ const getSearchPostsImpl = async function (params) {
     });
   }
 
-  // General content: sequential site search from page 1 till last page
+  // General content: sequential site search from page 1 till last page.
+  // Fast-stop immediately on HTTP 404/410 (e.g. blocked search term) instead of 6 wasted calls.
+  var hitNotFound = false;
   var fetchSitePage = function (sp) {
     var pageIndex = Math.max(0, sp - 1);
     var targetUrl =
@@ -701,6 +708,7 @@ const getSearchPostsImpl = async function (params) {
       commonHeaders: commonHeaders,
       signal: signal,
       kvStore: kvStore,
+      onNotFound: function () { hitNotFound = true; },
     });
   };
 
@@ -709,6 +717,7 @@ const getSearchPostsImpl = async function (params) {
     query: "xvideos:" + normQuery,
     page: page,
     fetchSitePage: fetchSitePage,
+    shouldStop: function () { return hitNotFound || Boolean(signal && signal.aborted); },
   });
 };
 

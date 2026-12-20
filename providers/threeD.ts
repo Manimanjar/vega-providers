@@ -325,6 +325,7 @@ export async function getPooledSearchPage(opts) {
   var page = Math.max(1, opts.page || 1);
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
+  var shouldStop = opts.shouldStop;
   var terms = opts.terms;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
@@ -368,6 +369,7 @@ export async function getPooledSearchPage(opts) {
       var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
         var currentTerm = terms[curTermIdx];
         var pagePosts = [];
         try {
@@ -375,7 +377,7 @@ export async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function (r) {
               setTimeout(r, 400);
@@ -385,6 +387,7 @@ export async function getPooledSearchPage(opts) {
             pagePosts = [];
           }
         }
+        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 2) {
@@ -422,6 +425,7 @@ export async function getPooledSearchPage(opts) {
       var emptyStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
         try {
@@ -429,7 +433,7 @@ export async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function (r) {
               setTimeout(r, 400);
@@ -440,6 +444,7 @@ export async function getPooledSearchPage(opts) {
           }
         }
         fetchedPages = sp;
+        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 3) break; // Genuine end of results after 3 consecutive empty pages

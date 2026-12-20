@@ -123,6 +123,33 @@ function raceMirrors(
   });
 }
 
+function decodeHtmlEntities(input: string): string {
+  const named: Record<string, string> = {
+    amp: "&",
+    lt: "<",
+    gt: ">",
+    quot: '"',
+    apos: "'",
+    nbsp: " ",
+    ndash: "–",
+    mdash: "—",
+    hellip: "…",
+    lsquo: "‘",
+    rsquo: "’",
+    ldquo: "“",
+    rdquo: "”",
+  };
+  return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    if (ent[0] === "#") {
+      const code = ent[1] === "x" || ent[1] === "X"
+        ? parseInt(ent.slice(2), 16)
+        : parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+    }
+    return named[ent.toLowerCase()] ?? full;
+  });
+}
+
 function parseDurationSeconds(text: string): number {
   if (!text) return 0;
   let sec = 0;
@@ -195,7 +222,7 @@ export const getMeta = async function ({
       /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
     );
     const decodedPlayerTitle = playerTitleMatch
-      ? playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")
+      ? decodeHtmlEntities(playerTitleMatch[2].replace(/\\(['"\\])/g, "$1")).trim()
       : null;
     const title =
       decodedPlayerTitle ||
