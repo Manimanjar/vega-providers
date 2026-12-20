@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -65,7 +65,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -113,7 +113,7 @@ function parsePartTitle(title) {
 function isExplicitSeriesTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -413,7 +413,7 @@ async function getBase(kvStore, axios) {
   }
   return DEFAULT_BASE_URL;
 }
-function raceMirrors(candidateBases, pathPart, axios, commonHeaders, maxAttemptsPerMirror = 3) {
+function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, maxAttemptsPerMirror = 3) {
   return new Promise((resolve) => {
     let resolved = false;
     let pending = candidateBases.length;
@@ -431,6 +431,7 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, maxAttempts
           Referer: `${curBase}/`,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         },
+        signal,
         timeout: 4500,
         maxRedirects: 5
       }).then((res) => {
@@ -478,9 +479,13 @@ function parseDurationSeconds(text) {
 }
 var getMeta = async function({
   link,
+  signal,
   providerContext
 }) {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) {
+    return { title: "XVideos Video", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBase(kvStore, axios);
   let pathPart = link || "";
   if (pathPart.startsWith("http")) {
@@ -502,9 +507,9 @@ var getMeta = async function({
   ].filter((b, idx, arr) => b && arr.indexOf(b) === idx);
   let effectiveUrl = `${baseUrl}${pathPart}`;
   try {
-    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
+    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
     if (!winner) {
-      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
+      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
     }
     if (!winner) {
       throw new Error("No HTML returned from any XVideos mirror");
@@ -513,7 +518,8 @@ var getMeta = async function({
     effectiveUrl = winner.effectiveUrl;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        kvStore.set("xvideos_learnedDomain", workingBase);
+        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {
+        });
       } catch (e) {
       }
     }

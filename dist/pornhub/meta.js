@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -66,7 +66,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -114,7 +114,7 @@ function parsePartTitle(title) {
 function isExplicitSeriesTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -480,9 +480,13 @@ async function fetchVideoById(viewkey, axios, candidateBases) {
 }
 var getMeta = async function({
   link,
+  signal,
   providerContext
 }) {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) {
+    return { title: "PornHub Video", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBase(kvStore, axios);
   const viewkey = extractViewkey(link);
   const safeWebUrl = link && link.startsWith("http") ? link : `https://de.pornhub.com${link && link.startsWith("/") ? "" : "/"}${link || ""}`;
@@ -565,6 +569,7 @@ var getMeta = async function({
               Referer: `${curBase}/`,
               Cookie: "platform=pc; bs=0"
             },
+            signal,
             timeout: 3e3,
             maxRedirects: 3
           });

@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -25,7 +25,6 @@ __export(stream_exports, {
   getStream: () => getStream
 });
 module.exports = __toCommonJS(stream_exports);
-var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://rule34video.com";
 var memoryCache = { data: null, expiresAt: 0 };
 async function getBase(kvStore, axios) {
@@ -48,21 +47,17 @@ async function getBase(kvStore, axios) {
       return cachedEntry.url.replace(/\/+$/, "");
     }
   }
-  if (axios) {
+  if (kvStore && typeof kvStore.get === "function") {
     try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 4e3 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 36e5;
-        const entry = res.data["rule34video"];
-        if (entry && entry.url) {
-          return entry.url.replace(/\/+$/, "");
+      const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
+      if (cachedRaw) {
+        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && cached.expiresAt > now) {
+          return String(cached.url).replace(/\/+$/, "");
         }
       }
     } catch (e) {
     }
-  }
-  if (kvStore && typeof kvStore.get === "function") {
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
       if (learned && typeof learned === "string" && learned.startsWith("http")) {
@@ -123,7 +118,8 @@ var getStream = async function({
   providerContext,
   isDownload
 }) {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) return [];
   const baseUrl = await getBase(kvStore, axios);
   const videoPageUrl = link.startsWith("http") ? link : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
   const defaultHeaders = {
@@ -141,37 +137,46 @@ var getStream = async function({
       maxRedirects: 5
     });
     const html = res.data;
-    const pageCookies = (res.headers["set-cookie"] || []).map((c) => c.split(";")[0]).join("; ");
+    const rawCookies = res.headers && res.headers["set-cookie"];
+    const cookieArr = Array.isArray(rawCookies) ? rawCookies : typeof rawCookies === "string" ? [rawCookies] : [];
+    const pageCookies = cookieArr.map((c) => c.split(";")[0]).join("; ");
     const streams = [];
     const addedUrls = /* @__PURE__ */ new Set();
     const seenQualities = /* @__PURE__ */ new Set();
     const rawVariants = [];
-    const flashVarUrls = [...html.matchAll(/video_(?:alt_)?url\d*:\s*['"](https?:\/\/[^'"]+)['"]/g)];
-    const flashVarLabels = [...html.matchAll(/video_(?:alt_)?url\d*_text:\s*['"]([^'"]+)['"]/g)];
-    for (let i = 0; i < flashVarUrls.length; i++) {
-      const u = flashVarUrls[i][1];
-      const lbl = flashVarLabels[i] ? flashVarLabels[i][1] : "";
+    const flashVarUrlMap = [];
+    for (const m of html.matchAll(/(video_(?:alt_)?url\d*):\s*['"](https?:\/\/[^'"]+)['"]/g)) {
+      flashVarUrlMap.push({ key: m[1], url: m[2] });
+    }
+    const flashVarLabelMap = {};
+    for (const m of html.matchAll(/(video_(?:alt_)?url\d*)_text:\s*['"]([^'"]+)['"]/g)) {
+      flashVarLabelMap[m[1]] = m[2];
+    }
+    for (let i = 0; i < flashVarUrlMap.length; i++) {
+      const u = flashVarUrlMap[i].url;
+      const lbl = (flashVarLabelMap[flashVarUrlMap[i].key] || "").toLowerCase();
+      const uLow = u.toLowerCase();
       if (!u || addedUrls.has(u)) continue;
       let qual = "720";
       let rank = 720;
       let label = "Direct 720p HD (High Speed CDN)";
-      if (lbl.includes("4k") || u.includes("2160p") || u.includes("_4k")) {
+      if (lbl.includes("4k") || lbl.includes("2160") || uLow.includes("2160p") || uLow.includes("_4k")) {
         qual = "2160";
         rank = 2160;
         label = "Direct 4K Ultra HD (High Speed CDN)";
-      } else if (lbl.includes("1080") || u.includes("1080p")) {
+      } else if (lbl.includes("1080") || uLow.includes("1080p")) {
         qual = "1080";
         rank = 1080;
         label = "Direct 1080p Full HD (High Speed CDN)";
-      } else if (lbl.includes("720") || u.includes("720p")) {
+      } else if (lbl.includes("720") || uLow.includes("720p")) {
         qual = "720";
         rank = 720;
         label = "Direct 720p HD (High Speed CDN)";
-      } else if (lbl.includes("480") || u.includes("480p")) {
+      } else if (lbl.includes("480") || uLow.includes("480p")) {
         qual = "480";
         rank = 480;
         label = "Direct 480p SD (High Speed CDN)";
-      } else if (lbl.includes("360") || u.includes("360p") || u.includes("_360")) {
+      } else if (lbl.includes("360") || uLow.includes("360p") || uLow.includes("_360")) {
         qual = "360";
         rank = 360;
         label = "Direct 360p (High Speed CDN)";
@@ -189,23 +194,25 @@ var getStream = async function({
       let qual = "720";
       let rank = 720;
       let label = "Direct 720p HD (High Speed CDN)";
-      if (text.includes("2160") || href.includes("2160p") || href.includes("_4k")) {
+      const tLow = text.toLowerCase();
+      const hLow = href.toLowerCase();
+      if (tLow.includes("4k") || tLow.includes("2160") || hLow.includes("2160p") || hLow.includes("_4k")) {
         qual = "2160";
         rank = 2160;
         label = "Direct 4K Ultra HD (High Speed CDN)";
-      } else if (text.includes("1080") || href.includes("1080p")) {
+      } else if (tLow.includes("1080") || hLow.includes("1080p")) {
         qual = "1080";
         rank = 1080;
         label = "Direct 1080p Full HD (High Speed CDN)";
-      } else if (text.includes("720") || href.includes("720p")) {
+      } else if (tLow.includes("720") || hLow.includes("720p")) {
         qual = "720";
         rank = 720;
         label = "Direct 720p HD (High Speed CDN)";
-      } else if (text.includes("480") || href.includes("480p")) {
+      } else if (tLow.includes("480") || hLow.includes("480p")) {
         qual = "480";
         rank = 480;
         label = "Direct 480p SD (High Speed CDN)";
-      } else if (text.includes("360") || href.includes("360p") || href.includes("_360")) {
+      } else if (tLow.includes("360") || hLow.includes("360p") || hLow.includes("_360")) {
         qual = "360";
         rank = 360;
         label = "Direct 360p (High Speed CDN)";

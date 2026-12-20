@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 "use strict";
 var __defProp = Object.defineProperty;
@@ -86,7 +86,10 @@ async function getBaseUrl(kvStore, axios) {
     try {
       const learned = await kvStore.get(LEARNED_KEY);
       if (learned && typeof learned === "string" && learned.startsWith("http") && !learned.includes("instavipclub")) {
-        return learned.replace(/\/+$/, "");
+        const cleanLearned = learned.replace(/\/+$/, "");
+        memoryCache.url = cleanLearned;
+        memoryCache.expiresAt = now + 3e5;
+        return cleanLearned;
       }
     } catch (e) {
     }
@@ -119,11 +122,15 @@ function recordRedirect(res, currentBase, kvStore) {
       if (origin && origin.startsWith("http") && origin !== currentBase && !origin.includes("instavipclub")) {
         memoryCache.url = origin;
         memoryCache.expiresAt = Date.now() + 18e5;
-        kvStore?.set(LEARNED_KEY, origin);
-        kvStore?.set(
-          BASE_CACHE_KEY,
-          JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
-        );
+        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {
+        });
+        Promise.resolve(
+          kvStore?.set(
+            BASE_CACHE_KEY,
+            JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
+          )
+        ).catch(() => {
+        });
       }
     } catch (e) {
     }

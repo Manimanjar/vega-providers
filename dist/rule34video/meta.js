@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -65,7 +65,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -113,7 +113,7 @@ function parsePartTitle(title) {
 function isExplicitSeriesTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -369,7 +369,6 @@ async function fetchSeriesParts(opts) {
 }
 
 // providers/rule34video/meta.ts
-var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://rule34video.com";
 var memoryCache = { data: null, expiresAt: 0 };
 async function getBase(kvStore, axios) {
@@ -392,21 +391,17 @@ async function getBase(kvStore, axios) {
       return cachedEntry.url.replace(/\/+$/, "");
     }
   }
-  if (axios) {
+  if (kvStore && typeof kvStore.get === "function") {
     try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 4e3 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 36e5;
-        const entry = res.data["rule34video"];
-        if (entry && entry.url) {
-          return entry.url.replace(/\/+$/, "");
+      const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
+      if (cachedRaw) {
+        const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
+        if (cached && cached.url && cached.expiresAt > now) {
+          return String(cached.url).replace(/\/+$/, "");
         }
       }
     } catch (e) {
     }
-  }
-  if (kvStore && typeof kvStore.get === "function") {
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
       if (learned && typeof learned === "string" && learned.startsWith("http")) {
@@ -441,9 +436,13 @@ async function getStoredAlbum(kvStore, url, rawLink) {
 }
 var getMeta = async function({
   link,
+  signal,
   providerContext
 }) {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) {
+    return { title: "Rule34Video", type: "movie", linkList: [] };
+  }
   const baseUrl = await getBase(kvStore, axios);
   const url = link.startsWith("http") ? link : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
   const storedAlbum = await getStoredAlbum(kvStore, url, link);
@@ -478,6 +477,8 @@ var getMeta = async function({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         Referer: baseUrl + "/"
       },
+      signal,
+      timeout: 12e3,
       maxRedirects: 5
     });
     const html = res.data;

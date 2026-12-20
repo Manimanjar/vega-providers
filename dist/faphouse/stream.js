@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.5
+// @vega-version 1.0.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -111,7 +111,8 @@ var getStream = async function({
   signal,
   providerContext
 }) {
-  const { axios, cheerio, kvStore } = providerContext;
+  const { axios, cheerio, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) return [];
   const streams = [];
   try {
     const baseUrl = await getBaseUrl(kvStore, axios);

@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -442,7 +442,10 @@ async function getBaseUrl(kvStore, axios) {
     try {
       const learned = await kvStore.get(LEARNED_KEY);
       if (learned && typeof learned === "string" && learned.startsWith("http") && !learned.includes("instavipclub")) {
-        return learned.replace(/\/+$/, "");
+        const cleanLearned = learned.replace(/\/+$/, "");
+        memoryCache.url = cleanLearned;
+        memoryCache.expiresAt = now + 3e5;
+        return cleanLearned;
       }
     } catch (e) {
     }
@@ -475,11 +478,15 @@ function recordRedirect(res, currentBase, kvStore) {
       if (origin && origin.startsWith("http") && origin !== currentBase && !origin.includes("instavipclub")) {
         memoryCache.url = origin;
         memoryCache.expiresAt = Date.now() + 18e5;
-        kvStore?.set(LEARNED_KEY, origin);
-        kvStore?.set(
-          BASE_CACHE_KEY,
-          JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
-        );
+        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {
+        });
+        Promise.resolve(
+          kvStore?.set(
+            BASE_CACHE_KEY,
+            JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
+          )
+        ).catch(() => {
+        });
       }
     } catch (e) {
     }
@@ -744,7 +751,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -1019,7 +1026,7 @@ async function getPosts(filterOrOptions, pageArg, signalArg, providerContextArg)
   } else {
     const catCfg = getCategoryConfig(filter);
     if (catCfg) {
-      const query = (catCfg.title || filter).toLowerCase();
+      const query = filter === "rel_other" ? "uncle" : (catCfg.title || filter).toLowerCase();
       const q = encodeURIComponent(query);
       targetUrl = page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
     } else {

@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -33,9 +33,9 @@ var getSettingsSchema = async function({
       key: "baseUrlOverride",
       type: "text",
       label: "Custom Domain / Mirror",
-      description: "Default: https://www.pornhub.com. Override if blocked by your ISP (e.g. https://www.pornhub.net)",
-      placeholder: "https://www.pornhub.com",
-      defaultValue: "https://www.pornhub.com"
+      description: "Default: https://www.pornhub.org. Override if blocked by your ISP (e.g. https://www.pornhub.com or https://www.pornhub.net)",
+      placeholder: "https://www.pornhub.org",
+      defaultValue: "https://www.pornhub.org"
     },
     {
       key: "only3D",

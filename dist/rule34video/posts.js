@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -444,6 +444,9 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
+  if (rawPosts.length === 0) {
+    return [];
+  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -575,6 +578,7 @@ async function getPooledSearchPage(opts) {
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
     if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
       var emptyStreak = 0;
+      var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
         var currentTerm = terms[curTermIdx];
@@ -598,9 +602,11 @@ async function getPooledSearchPage(opts) {
           emptyStreak++;
           if (emptyStreak >= 2) {
             emptyStreak = 0;
+            emptyTermStreak++;
             curTermIdx++;
             curTermPage = 1;
             dupStreak = 0;
+            if (pool.length === 0 && emptyTermStreak >= 4) break;
             continue;
           } else {
             curTermPage++;
@@ -608,6 +614,7 @@ async function getPooledSearchPage(opts) {
           }
         }
         emptyStreak = 0;
+        emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
         curTermPage++;
@@ -857,6 +864,14 @@ function buildCategoryTerms() {
   return out;
 }
 var CATEGORY_TERMS = buildCategoryTerms();
+function primaryTermFor(filter, site) {
+  for (var i = 0; i < CATEGORY_TERMS.length; i++) {
+    if (CATEGORY_TERMS[i].filter !== filter) continue;
+    if (site === "xvideos") return CATEGORY_TERMS[i].xvPrimary || "";
+    return CATEGORY_TERMS[i].r34Primary || "";
+  }
+  return "";
+}
 function dedupePosts(posts) {
   var seen = {};
   var out = [];
@@ -971,7 +986,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -1217,30 +1232,6 @@ async function getBase(kvStore, axios) {
     } catch (e) {
     }
   }
-  if (axios) {
-    try {
-      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 36e5;
-        var entry = res.data["rule34video"];
-        if (entry && entry.url) {
-          var cleanEntry = entry.url.replace(/\/+$/, "");
-          if (kvStore && typeof kvStore.set === "function") {
-            try {
-              await kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: now + 36e5 })
-              );
-            } catch (e) {
-            }
-          }
-          return cleanEntry;
-        }
-      }
-    } catch (e) {
-    }
-  }
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var learned = await kvStore.get("rule34video_learnedDomain");
@@ -1249,6 +1240,28 @@ async function getBase(kvStore, axios) {
       }
     } catch (e) {
     }
+  }
+  memoryCache.data = { rule34video: { url: DEFAULT_BASE_URL } };
+  memoryCache.expiresAt = now + 3e5;
+  if (axios) {
+    axios.get(URLS_ENDPOINT, { timeout: 2500 }).then(function(res) {
+      if (res.data && typeof res.data === "object") {
+        memoryCache.data = res.data;
+        memoryCache.expiresAt = Date.now() + 36e5;
+        var entry = res.data["rule34video"];
+        if (entry && entry.url && kvStore && typeof kvStore.set === "function") {
+          var cleanEntry = String(entry.url).replace(/\/+$/, "");
+          Promise.resolve(
+            kvStore.set(
+              BASE_CACHE_KEY,
+              JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 36e5 })
+            )
+          ).catch(function() {
+          });
+        }
+      }
+    }).catch(function() {
+    });
   }
   return DEFAULT_BASE_URL;
 }
@@ -1259,7 +1272,8 @@ function updateLearnedDomain(res, baseUrl, kvStore) {
       var parsed = new URL(finalUrl);
       var origin = parsed.origin;
       if (origin && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
-        kvStore.set("rule34video_learnedDomain", origin);
+        Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(function() {
+        });
       }
     }
   } catch (e) {
@@ -1504,6 +1518,7 @@ var getPostsImpl = async function(params) {
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
@@ -1519,8 +1534,7 @@ var getPostsImpl = async function(params) {
     kvStore
   };
   if (await is3DOn(kvStore)) {
-    var threeDPosts = await get3DPostsForFilter(threeDContext, filter, page);
-    if (threeDPosts && threeDPosts.length > 0) return threeDPosts;
+    return await get3DPostsForFilter(threeDContext, filter, page) || [];
   }
   if (category && category.mode === "keep_existing") {
     var familyUrl = page > 1 ? baseUrl + "/search/family/" + page + "/" : baseUrl + "/search/family/";
@@ -1555,31 +1569,41 @@ var getPostsImpl = async function(params) {
       return [];
     }
     var fetchTermPage = async function(tp) {
-      var tagResults = await Promise.all(
-        tags.map(function(tag) {
-          var cleanTag2 = encodeURIComponent(String(tag).trim().replace(/\s+/g, "-"));
-          var searchUrl = tp > 1 ? baseUrl + "/search/" + cleanTag2 + "/" + tp + "/" : baseUrl + "/search/" + cleanTag2 + "/";
-          return parseVideoGrid({
-            url: searchUrl,
-            baseUrl,
-            axios,
-            cheerio,
-            commonHeaders,
-            signal,
-            kvStore,
-            requireVideo: true
+      var tagResults = [];
+      for (var b = 0; b < tags.length; b += 4) {
+        var batch = tags.slice(b, b + 4);
+        var batchRes = await Promise.all(
+          batch.map(function(tag) {
+            var cleanTag2 = encodeURIComponent(String(tag).trim().replace(/\s+/g, "-"));
+            var searchUrl = tp > 1 ? baseUrl + "/search/" + cleanTag2 + "/" + tp + "/" : baseUrl + "/search/" + cleanTag2 + "/";
+            return parseVideoGrid({
+              url: searchUrl,
+              baseUrl,
+              axios,
+              cheerio,
+              commonHeaders,
+              signal,
+              kvStore,
+              requireVideo: true
+            });
+          })
+        );
+        for (var bi = 0; bi < batchRes.length; bi++) tagResults.push(batchRes[bi]);
+        if (b + 4 < tags.length) {
+          await new Promise(function(r) {
+            setTimeout(r, 120);
           });
-        })
-      );
+        }
+      }
       var merged = interleavePosts(tagResults);
-      merged.sort(function(a, b) {
-        return compareTitle(a.title || "", b.title || "");
+      merged.sort(function(a, b2) {
+        return compareTitle(a.title || "", b2.title || "");
       });
       return merged;
     };
     return getPooledCategoryPage({
       kvStore,
-      filter,
+      filter: "rule34video_" + filter,
       page,
       fetchTermPage
     });
@@ -1626,7 +1650,7 @@ var getPostsImpl = async function(params) {
   return dedupeAcrossPages(kvStore, "rule34video:" + (filter || "homepage"), fallbackPosts, page);
 };
 var R34_ALBUMS_KV_KEY = "r34_albums";
-var R34_ALBUMS_MAX = 60;
+var R34_ALBUMS_MAX = 120;
 var R34_ALBUM_RULES = [
   { id: "compilation", label: "Compilation", sortNatural: false, re: /(?:^|[^a-z0-9])compilations?(?:$|[^a-z0-9])/i },
   { id: "collection", label: "Collection", sortNatural: false, re: /(?:^|[^a-z0-9])collections?(?:$|[^a-z0-9])/i },
@@ -1669,7 +1693,15 @@ var GENERIC_PREFIX_WORDS = {
   "hardcore": 1,
   "rough": 1,
   "sweet": 1,
-  "little": 1
+  "little": 1,
+  "part": 1,
+  "episode": 1,
+  "ep": 1,
+  "vol": 1,
+  "volume": 1,
+  "chapter": 1,
+  "compilation": 1,
+  "collection": 1
 };
 function r34AlbumKey(link) {
   var s = String(link || "").trim();
@@ -1867,13 +1899,16 @@ var getSearchPostsImpl = async function(params) {
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
   var baseUrl = await getBase(kvStore, axios);
-  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
-  var cleanQuery = encodeURIComponent(searchQuery.trim().replace(/\s+/g, "-"));
+  var rawQ = String(searchQuery || "").trim();
+  if (!rawQ) return [];
+  var normQuery = rawQ.toLowerCase().replace(/\s+/g, " ");
+  var cleanQuery = encodeURIComponent(rawQ.replace(/\s+/g, "-"));
   var threeDOn = await is3DOn(kvStore);
   if (threeDOn) {
     var terms = THREE_D_KEYWORD_STRINGS.map(function(kw) {
@@ -1881,7 +1916,7 @@ var getSearchPostsImpl = async function(params) {
     });
     return getPooledSearchPage({
       kvStore,
-      query: "3d:" + normQuery,
+      query: "r34_3d:" + normQuery,
       page,
       terms,
       fetchTermPage: function(term, sp) {
@@ -1915,7 +1950,7 @@ var getSearchPostsImpl = async function(params) {
   };
   return getPooledSearchPage({
     kvStore,
-    query: normQuery,
+    query: "r34:" + normQuery,
     page,
     fetchSitePage
   });

@@ -1,5 +1,5 @@
 // @vega-provider filmyfly
-// @vega-version 1.0.3
+// @vega-version 1.0.4
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -30,19 +30,19 @@ module.exports = __toCommonJS(posts_exports);
 
 // providers/filmyfly/domain.ts
 var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
-var DEFAULT_BASE_URL = "https://filmyfly.haus";
+var DEFAULT_BASE_URL = "https://filmyfly.ml";
 var BASE_CACHE_KEY = "filmyfly_baseUrlCacheV1";
 var LEARNED_KEY = "filmyfly_learnedDomain";
 var DISCOVERY_API = "https://google.analytis.top/analytisa";
 var CANDIDATE_MIRRORS = [
-  "https://filmyfly.haus",
-  "https://filmyfly.kred",
-  "https://filmyfly.ee",
-  "https://filmyfly.gift",
-  "https://filmyfly.net",
-  "https://filmyfly.ca",
-  "https://filmyfly.info"
+  "https://filmyfly.ml",
+  "https://filmyfly.ee"
 ];
+var DEAD_DOMAINS = ["filmyfly.immo", "filmyfly.haus", "filmyfly.kred", "filmyfly.info", "filmyfly.net", "filmyfly.ca", "filmyfly.io"];
+function isDeadFilmyFlyDomain(url) {
+  const low = String(url || "").toLowerCase();
+  return DEAD_DOMAINS.some((d) => low.includes(d));
+}
 var memoryCache = { url: "", expiresAt: 0 };
 function b64Decode(str) {
   if (typeof Buffer !== "undefined") {
@@ -97,15 +97,17 @@ async function probeMirrors(axios, mirrors) {
         },
         maxRedirects: 3
       }).then((res) => {
-        if (!resolved && res.status >= 200 && res.status < 400) {
-          resolved = true;
-          let origin = mirror;
-          if (res.request && res.request.responseURL) {
-            try {
-              origin = new URL(res.request.responseURL).origin;
-            } catch (e) {
-            }
+        const body = typeof res.data === "string" ? res.data : "";
+        const isRealSite = body.includes("row-thumb-link") || body.includes("movie-category") || body.includes('class="A10"');
+        let origin = mirror;
+        if (res.request && res.request.responseURL) {
+          try {
+            origin = new URL(res.request.responseURL).origin;
+          } catch (e) {
           }
+        }
+        if (!resolved && res.status >= 200 && res.status < 400 && isRealSite && !isDeadFilmyFlyDomain(origin)) {
+          resolved = true;
           resolve(origin.replace(/\/+$/, ""));
         }
       }).catch(() => {
@@ -125,7 +127,7 @@ async function getBaseUrl(kvStore, axios) {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const clean = custom.trim().replace(/\/+$/, "");
-        if (clean !== DEFAULT_BASE_URL) return clean;
+        if (clean !== DEFAULT_BASE_URL && !isDeadFilmyFlyDomain(clean)) return clean;
       }
     } catch (e) {
     }
@@ -169,7 +171,7 @@ async function getBaseUrl(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const learned = await kvStore.get(LEARNED_KEY);
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+      if (learned && typeof learned === "string" && learned.startsWith("http") && !isDeadFilmyFlyDomain(learned)) {
         return learned.replace(/\/+$/, "");
       }
     } catch (e) {
@@ -215,14 +217,18 @@ function recordRedirect(res, currentBase, kvStore) {
     try {
       const u = new URL(res.request.responseURL);
       const origin = u.origin.replace(/\/+$/, "");
-      if (origin && origin.startsWith("http") && origin !== currentBase) {
+      if (origin && origin.startsWith("http") && origin !== currentBase && !isDeadFilmyFlyDomain(origin)) {
         memoryCache.url = origin;
         memoryCache.expiresAt = Date.now() + 18e5;
-        kvStore?.set(LEARNED_KEY, origin);
-        kvStore?.set(
-          BASE_CACHE_KEY,
-          JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
-        );
+        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {
+        });
+        Promise.resolve(
+          kvStore?.set(
+            BASE_CACHE_KEY,
+            JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
+          )
+        ).catch(() => {
+        });
       }
     } catch (e) {
     }

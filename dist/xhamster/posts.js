@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -475,6 +475,7 @@ var categories_config_default = {
 };
 
 // providers/threeD.ts
+var THREE_D_TOGGLE_KEY = "only3D";
 var CAT_POOL_META_KEY = "catPoolMetaV1";
 var CAT_POOL_KEY = "catPoolV1";
 var CAT_POOL_TTL_MS = 36e5;
@@ -534,6 +535,9 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
+  if (rawPosts.length === 0) {
+    return [];
+  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -665,6 +669,7 @@ async function getPooledSearchPage(opts) {
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
     if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
       var emptyStreak = 0;
+      var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
         var currentTerm = terms[curTermIdx];
@@ -688,9 +693,11 @@ async function getPooledSearchPage(opts) {
           emptyStreak++;
           if (emptyStreak >= 2) {
             emptyStreak = 0;
+            emptyTermStreak++;
             curTermIdx++;
             curTermPage = 1;
             dupStreak = 0;
+            if (pool.length === 0 && emptyTermStreak >= 4) break;
             continue;
           } else {
             curTermPage++;
@@ -698,6 +705,7 @@ async function getPooledSearchPage(opts) {
           }
         }
         emptyStreak = 0;
+        emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
         curTermPage++;
@@ -810,6 +818,15 @@ var THREE_D_KEYWORDS = [
 var THREE_D_KEYWORD_STRINGS = THREE_D_KEYWORDS.map(function(k) {
   return k.kw;
 });
+var is3DOn = async function(kvStore) {
+  if (!kvStore || typeof kvStore.get !== "function") return false;
+  try {
+    var raw = await kvStore.get(THREE_D_TOGGLE_KEY);
+    return raw === true || raw === 1 || raw === "true" || raw === "1";
+  } catch (e) {
+    return false;
+  }
+};
 function normalizeLink(link) {
   if (!link || typeof link !== "string") return "";
   try {
@@ -951,6 +968,46 @@ function dedupePosts(posts) {
   }
   return out;
 }
+async function dedupeAcrossPages(kvStore, key, posts, page) {
+  var clean = dedupePosts(posts || []);
+  if (!kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
+    return clean;
+  }
+  var pNum = Math.max(1, page || 1);
+  var storeKey = "seenPageLinksV1:" + key;
+  var now = Date.now();
+  try {
+    if (pNum === 1) {
+      var keys1 = clean.map(function(x) {
+        return normalizeLink(x.link);
+      }).filter(Boolean);
+      await kvSetJson(kvStore, storeKey, { keys: keys1.slice(-2500), ts: now });
+      return clean;
+    }
+    var saved = await kvGetJson(kvStore, storeKey);
+    var prevKeys = saved && Array.isArray(saved.keys) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS ? saved.keys : [];
+    var seenMap = {};
+    for (var i = 0; i < prevKeys.length; i++) {
+      seenMap[prevKeys[i]] = true;
+    }
+    var fresh = [];
+    var newKeys = prevKeys.slice();
+    for (var j = 0; j < clean.length; j++) {
+      var item = clean[j];
+      var k = normalizeLink(item.link);
+      if (!k || seenMap[k]) continue;
+      seenMap[k] = true;
+      newKeys.push(k);
+      fresh.push(item);
+    }
+    if (fresh.length > 0) {
+      await kvSetJson(kvStore, storeKey, { keys: newKeys.slice(-2500), ts: now });
+    }
+    return fresh;
+  } catch (e) {
+    return clean;
+  }
+}
 function parsePostDurationSeconds(p) {
   if (!p) return 0;
   if (typeof p._dur === "number" && p._dur > 0) return p._dur;
@@ -1012,7 +1069,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -1209,7 +1266,6 @@ function groupSeriesPosts(posts) {
 var DEFAULT_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 var MAX_LIST_ATTEMPTS = 5;
 var MIN_DURATION_SECONDS = 120;
-var MAX_SEEN_ENTRIES = 800;
 function normalizeCookie(raw) {
   return String(raw || "").replace(/^cookie\s*:\s*/i, "").replace(/[\r\n\t]+/g, " ").trim();
 }
@@ -1233,13 +1289,7 @@ async function getCookieHeader(kvStore) {
   return sessionCookie;
 }
 async function getOnly3D(kvStore) {
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      return !!await kvStore.get("only3D");
-    } catch (e) {
-    }
-  }
-  return false;
+  return is3DOn(kvStore);
 }
 function parseInitials(html) {
   if (!html) return null;
@@ -1348,25 +1398,6 @@ function parseVideoEntries(html, baseUrl, requireLoggedIn = false) {
   }
   return posts;
 }
-async function loadSeen(kvStore, key) {
-  if (!kvStore || typeof kvStore.get !== "function") return [];
-  try {
-    const raw = await kvStore.get(key);
-    if (!raw) return [];
-    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
-  } catch (e) {
-    return [];
-  }
-}
-async function saveSeen(kvStore, key, list) {
-  if (!kvStore || typeof kvStore.set !== "function") return;
-  try {
-    const trimmed = list.slice(-MAX_SEEN_ENTRIES);
-    await kvStore.set(key, JSON.stringify(trimmed));
-  } catch (e) {
-  }
-}
 async function fetchListingPage(axios, requestUrl, baseUrl, cookieHeader, signal, kvStore, requireLoggedIn = false) {
   let lastPosts = [];
   for (let attempt = 1; attempt <= MAX_LIST_ATTEMPTS; attempt++) {
@@ -1422,6 +1453,7 @@ var getPostsImpl = async function({
   signal,
   providerContext
 }) {
+  if (!providerContext || !providerContext.axios) return [];
   const { axios, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
@@ -1554,6 +1586,7 @@ var getSearchPostsImpl = async function({
   signal,
   providerContext
 }) {
+  if (!providerContext || !providerContext.axios) return [];
   const { axios, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
@@ -1582,16 +1615,3 @@ var getSearchPosts = async function(params) {
   const posts = await getSearchPostsImpl(params);
   return groupSeriesPosts(keepLongEnough(posts || []));
 };
-async function dedupeAcrossPages(kvStore, key, posts, page) {
-  if (page === 1) {
-    await saveSeen(kvStore, key, posts.map((x) => x.link));
-    return posts;
-  }
-  const seen = await loadSeen(kvStore, key);
-  const seenSet = new Set(seen);
-  const fresh = posts.filter((x) => !seenSet.has(x.link));
-  if (fresh.length > 0) {
-    await saveSeen(kvStore, key, [...seen, ...fresh.map((x) => x.link)]);
-  }
-  return fresh;
-}

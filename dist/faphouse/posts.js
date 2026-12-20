@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.5
+// @vega-version 1.0.6
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -461,6 +461,7 @@ var categories_config_default = {
 };
 
 // providers/threeD.ts
+var THREE_D_TOGGLE_KEY = "only3D";
 var CAT_POOL_META_KEY = "catPoolMetaV1";
 var CAT_POOL_KEY = "catPoolV1";
 var CAT_POOL_TTL_MS = 36e5;
@@ -520,6 +521,9 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
+  if (rawPosts.length === 0) {
+    return [];
+  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -651,6 +655,7 @@ async function getPooledSearchPage(opts) {
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
     if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
       var emptyStreak = 0;
+      var emptyTermStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd && curTermIdx < terms.length) {
         var currentTerm = terms[curTermIdx];
@@ -674,9 +679,11 @@ async function getPooledSearchPage(opts) {
           emptyStreak++;
           if (emptyStreak >= 2) {
             emptyStreak = 0;
+            emptyTermStreak++;
             curTermIdx++;
             curTermPage = 1;
             dupStreak = 0;
+            if (pool.length === 0 && emptyTermStreak >= 4) break;
             continue;
           } else {
             curTermPage++;
@@ -684,6 +691,7 @@ async function getPooledSearchPage(opts) {
           }
         }
         emptyStreak = 0;
+        emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
         curTermPage++;
@@ -796,6 +804,15 @@ var THREE_D_KEYWORDS = [
 var THREE_D_KEYWORD_STRINGS = THREE_D_KEYWORDS.map(function(k) {
   return k.kw;
 });
+var is3DOn = async function(kvStore) {
+  if (!kvStore || typeof kvStore.get !== "function") return false;
+  try {
+    var raw = await kvStore.get(THREE_D_TOGGLE_KEY);
+    return raw === true || raw === 1 || raw === "true" || raw === "1";
+  } catch (e) {
+    return false;
+  }
+};
 function normalizeLink(link) {
   if (!link || typeof link !== "string") return "";
   try {
@@ -1038,7 +1055,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -1356,16 +1373,11 @@ var getPostsImpl = async function({
   signal,
   providerContext
 }) {
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   const { axios, cheerio, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
-  let only3D = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      only3D = !!await kvStore.get("only3D");
-    } catch (e) {
-    }
-  }
+  const only3D = await is3DOn(kvStore);
   const configCat = getConfigCategory(filter);
   if (only3D) {
     if (!filter || filter === "trending" || filter === "homepage" || filter === "/c/3d/videos") {
@@ -1480,18 +1492,13 @@ var getSearchPostsImpl = async function({
   signal,
   providerContext
 }) {
+  if (!providerContext || !providerContext.axios || !providerContext.cheerio) return [];
   const { axios, cheerio, kvStore } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
   const query = (searchQuery || "").trim();
   if (!query) return [];
-  let only3D = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      only3D = !!await kvStore.get("only3D");
-    } catch (e) {
-    }
-  }
+  const only3D = await is3DOn(kvStore);
   if (only3D) {
     const terms = THREE_D_KEYWORD_STRINGS.map((kw) => `${query} ${kw}`);
     return getPooledSearchPage({

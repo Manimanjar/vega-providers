@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -119,8 +119,8 @@ var getStream = async function({
   providerContext,
   isDownload
 }) {
-  const { axios, commonHeaders, kvStore } = providerContext;
-  if (!link) return [];
+  const { axios, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !link) return [];
   const baseUrl = await getBase(kvStore, axios);
   let pathPart = link;
   if (link.startsWith("http")) {
@@ -176,7 +176,8 @@ var getStream = async function({
           try {
             effectiveOrigin2 = new URL(res.request.responseURL).origin.replace(/\/+$/, "");
             if (effectiveOrigin2 && effectiveOrigin2.startsWith("http") && kvStore) {
-              kvStore.set("pornhub_learnedDomain", effectiveOrigin2);
+              Promise.resolve(kvStore.set("pornhub_learnedDomain", effectiveOrigin2)).catch(() => {
+              });
             }
           } catch (e) {
           }
@@ -193,8 +194,8 @@ var getStream = async function({
       }).catch((err) => {
         if (resolved) return;
         const status = err?.response?.status;
-        if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 6) {
-          setTimeout(() => attemptMirror(curBase, attempt + 1), 80);
+        if (!signal?.aborted && (!status || status >= 500 || status === 429) && attempt < 2) {
+          setTimeout(() => attemptMirror(curBase, attempt + 1), status === 429 ? 500 : 200);
           return;
         }
         pending--;

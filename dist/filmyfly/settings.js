@@ -1,5 +1,5 @@
 // @vega-provider filmyfly
-// @vega-version 1.0.3
+// @vega-version 1.0.4
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -33,9 +33,9 @@ var getSettingsSchema = async function({
       key: "baseUrlOverride",
       type: "text",
       label: "Custom Domain / Mirror",
-      description: "Default: https://filmyfly.kred. Override if blocked or changed (e.g. https://filmyfly.info, https://filmyfly.net)",
-      placeholder: "https://filmyfly.kred",
-      defaultValue: "https://filmyfly.kred"
+      description: "Default: https://filmyfly.ml. Override if blocked or changed (e.g. https://filmyfly.ee)",
+      placeholder: "https://filmyfly.ml",
+      defaultValue: "https://filmyfly.ml"
     }
   ];
 };

@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.6
+// @vega-version 2.4.7
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -125,7 +125,8 @@ var getStream = async function({
   providerContext,
   isDownload
 }) {
-  const { axios, commonHeaders, kvStore } = providerContext;
+  const { axios, commonHeaders, kvStore } = providerContext || {};
+  if (!axios || !link) return [];
   const baseUrl = await getBase(kvStore, axios);
   let pathPart = link || "";
   if (pathPart.startsWith("http")) {
@@ -158,7 +159,8 @@ var getStream = async function({
     const { html, workingBase } = winner;
     if (kvStore && typeof kvStore.set === "function" && workingBase) {
       try {
-        kvStore.set("xvideos_learnedDomain", workingBase);
+        Promise.resolve(kvStore.set("xvideos_learnedDomain", workingBase)).catch(() => {
+        });
       } catch (e) {
       }
     }

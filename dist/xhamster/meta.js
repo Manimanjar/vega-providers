@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -153,9 +153,13 @@ function parseInitials(html) {
 }
 var getMeta = async function({
   link,
+  signal,
   providerContext
 }) {
-  const { axios, cheerio, kvStore } = providerContext;
+  const { axios, cheerio, kvStore } = providerContext || {};
+  if (!axios || !cheerio || !link) {
+    return { title: "XHamster Video", type: "movie", linkList: [] };
+  }
   let safeWebUrl = link || "";
   try {
     const baseUrl = await getBaseUrl(kvStore, axios);
@@ -172,7 +176,7 @@ var getMeta = async function({
       } catch (e) {
       }
     }
-    const cookieHeader = String(sessionCookie || "").trim();
+    const cookieHeader = String(sessionCookie || "").replace(/^cookie\s*:\s*/i, "").replace(/[\r\n\t]+/g, " ").trim();
     const res = await axios.get(targetUrl, {
       headers: {
         "User-Agent": DEFAULT_USER_AGENT,
@@ -180,6 +184,7 @@ var getMeta = async function({
         Referer: `${baseUrl}/`,
         ...cookieHeader ? { Cookie: cookieHeader } : {}
       },
+      signal,
       timeout: 15e3,
       maxRedirects: 3
     });

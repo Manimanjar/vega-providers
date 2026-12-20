@@ -1,5 +1,5 @@
 // @vega-provider filmyfly
-// @vega-version 1.0.3
+// @vega-version 1.0.4
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -62,7 +62,7 @@ async function extractFromFilesdl(filesdlUrl, axios, cheerio, signal) {
           validateStatus: (s) => s >= 200 && s < 400,
           timeout: 4e3
         });
-        const location = redRes.headers.location;
+        const location = redRes.headers && redRes.headers.location;
         if (location && location.startsWith("http")) {
           seen.add(location);
           streams.push({
@@ -71,6 +71,15 @@ async function extractFromFilesdl(filesdlUrl, axios, cheerio, signal) {
             type: "mp4",
             quality: q,
             headers: { "User-Agent": USER_AGENT }
+          });
+        } else if (!seen.has(cleanFffast)) {
+          seen.add(cleanFffast);
+          streams.push({
+            server: `Fast Direct Stream (10Gbps) [${q}p]`,
+            link: cleanFffast,
+            type: "mp4",
+            quality: q,
+            headers: { "User-Agent": USER_AGENT, Referer: targetUrl }
           });
         }
       } catch (e) {
@@ -162,8 +171,8 @@ var getStream = async function({
   providerContext,
   isDownload
 }) {
-  const { axios, cheerio } = providerContext;
-  if (!link) return [];
+  const { axios, cheerio } = providerContext || {};
+  if (!axios || !cheerio || !link) return [];
   let cleanLink = link;
   if (cleanLink.includes("filesdl") && cleanLink.includes("/drive/")) {
     cleanLink = cleanLink.replace("/drive/", "/cloud/");
@@ -240,7 +249,7 @@ var getStream = async function({
     const html = res.data || "";
     const $ = cheerio.load(html);
     const btnHref = $(".dlbtn a, a.bg2, a[href*='linkmake'], a[href*='filesdl']").first().attr("href");
-    if (btnHref && btnHref.startsWith("http")) {
+    if (btnHref && btnHref.startsWith("http") && btnHref !== cleanLink && btnHref !== link) {
       return getStream({
         link: btnHref,
         type,

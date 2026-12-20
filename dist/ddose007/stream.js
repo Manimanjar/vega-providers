@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -86,7 +86,10 @@ async function getBaseUrl(kvStore, axios) {
     try {
       const learned = await kvStore.get(LEARNED_KEY);
       if (learned && typeof learned === "string" && learned.startsWith("http") && !learned.includes("instavipclub")) {
-        return learned.replace(/\/+$/, "");
+        const cleanLearned = learned.replace(/\/+$/, "");
+        memoryCache.url = cleanLearned;
+        memoryCache.expiresAt = now + 3e5;
+        return cleanLearned;
       }
     } catch (e) {
     }

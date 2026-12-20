@@ -1,5 +1,5 @@
 // @vega-provider xhamster
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -32,8 +32,7 @@ var DEFAULT_BASE_URL = "https://xhamster.com";
 var BASE_CACHE_KEY = "xhamster_baseUrlCacheV1";
 var LEARNED_KEY = "xhamster_learnedDomain";
 var CANDIDATE_MIRRORS = [
-  "https://xhamster.com",
-  "https://xhamster.desi"
+  "https://xhamster.com"
 ];
 var memoryCache = { url: "", expiresAt: 0 };
 async function getBaseUrl(kvStore, axios) {
