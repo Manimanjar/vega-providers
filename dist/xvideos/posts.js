@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.16
+// @vega-version 2.4.17
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1591,6 +1591,7 @@ async function parseVideoGrid(options) {
       if (notFound || rateLimited || signal && signal.aborted) break;
       if (res && res.status === 200) break;
     }
+    if (signal && signal.aborted) return [];
     if (!res) throw lastErr || new Error("no response from any mirror");
     updateLearnedDomain(res, activeBase, kvStore);
     var html = res.data;
@@ -1655,6 +1656,8 @@ async function parseVideoGrid(options) {
       var cornerTag = durationText ? hdTag ? durationText + " \u2022 " + hdTag : durationText : hdTag || void 0;
       var cleanHref = rawHref.replace(/\/THUMBNUM\//gi, "/0/");
       var absoluteLink = cleanHref.startsWith("http") ? cleanHref : activeBase + (cleanHref.startsWith("/") ? "" : "/") + cleanHref;
+      if (options.filter3D && !isReal3DCard(rawTitle, cleanHref)) return;
+      if (options.filterCatRe && !matchesCardCategory(rawTitle, cleanHref, options.filterCatRe)) return;
       posts.push({
         title: rawTitle,
         link: absoluteLink,
@@ -1664,6 +1667,9 @@ async function parseVideoGrid(options) {
         cornerTag
       });
     });
+    if (seenVideoIds.size === 0 && typeof options.onEmpty === "function") {
+      options.onEmpty();
+    }
     posts.sort(function(a, b2) {
       return compareTitle(a.title || "", b2.title || "");
     });
@@ -1681,35 +1687,76 @@ function getCategory(filter) {
     return category.filter === filter;
   });
 }
-var XV_3D_HOME_TERMS = [
+var XV_3D_PROOF_RE = /\b(3d|3dx|3d-?animation|3d-?hentai|3d-?cartoon|sfm|s2fm|source[\s_-]*filmmaker|blender|mmd|cgi|daz[\s_-]*3d|daz3d|koikatsu|honey[\s_-]*select|virt[\s_-]*a[\s_-]*mate|vam|unreal[\s_-]*engine|gameplay|walkthrough|visual[\s_-]*novel|ren'?py|all[\s_-]+sex[\s_-]+scenes|full[\s_-]+game|being[\s_-]+a[\s_-]+d\.?i\.?k\.?|treasure[\s_-]+of[\s_-]+nadia|lust[\s_-]+epidemic|milfy[\s_-]+city|freshwomen|sisters[\s_-]+in[\s_-]+sin|lust[\s_-]+(?:&|and)[\s_-]+passion|secret[\s_-]+of[\s_-]+the[\s_-]+house|above[\s_-]+the[\s_-]+clouds|wild[\s_-]+life|subverse|sims[\s_-]*[234]|render|siren[\s_-]*ai|3d[\s_-]+ai|ai[\s_-]+3d)\b/i;
+function isReal3DCard(title, href) {
+  var text = String(title || "") + " " + String(href || "").replace(/[_\/-]+/g, " ");
+  return XV_3D_PROOF_RE.test(text);
+}
+function matchesCardCategory(title, href, re) {
+  if (!re) return true;
+  var text = String(title || "") + " " + String(href || "").replace(/[_\/-]+/g, " ");
+  return re.test(text);
+}
+var XV_3D_HOME_HUBS = [
   "tag:3d",
   "tag:3d-animation",
   "tag:3d-hentai",
+  "tag:3d-cartoon",
   "tag:sfm",
-  "3d",
-  "3d animation",
-  "3d hentai",
-  "3d cartoon",
-  "sfm",
-  "animation",
-  "gameplay",
-  "walkthrough",
-  "source filmmaker",
-  "virt a mate",
-  "cartoon",
-  "hentai"
+  "tag:source-filmmaker",
+  "tag:virt-a-mate",
+  "tag:koikatsu"
 ];
-var XV_3D_CAT_QUALIFIERS = [
-  "3d",
-  "animation",
-  "sfm",
-  "gameplay",
-  "walkthrough",
-  "cartoon",
-  "hentai",
-  "source filmmaker",
-  "virt a mate"
-];
+var XV_3D_CAT_SPECS = {
+  family: {
+    re: /\b(family|families|stepfamily|step[\s_-]*family|taboo|incest)\b/i,
+    terms: ["family 3d", "stepfamily 3d", "family sfm", "family gameplay"]
+  },
+  incest: {
+    re: /\b(family|families|stepfamily|step[\s_-]*family|taboo|incest|step)\b/i,
+    terms: ["taboo sfm", "taboo gameplay", "stepfamily 3d", "taboo 3d", "stepfamily sfm"]
+  },
+  rel_sister: {
+    re: /\b(sister|sisters|stepsister|stepsisters|stepsis|step[\s_-]*sis|step[\s_-]*sister|sis|cousin)\b/i,
+    terms: ["sister 3d", "sister sfm", "sister gameplay", "stepsister 3d", "stepsis 3d"]
+  },
+  rel_brother: {
+    re: /\b(brother|brothers|stepbrother|stepbrothers|stepbro|step[\s_-]*bro|step[\s_-]*brother|bro)\b/i,
+    terms: ["brother 3d", "stepbro 3d", "stepbrother 3d", "brother sfm", "brother gameplay"]
+  },
+  rel_mom: {
+    re: /\b(mom|moms|mother|mothers|stepmom|stepmother|step[\s_-]*mom|step[\s_-]*mother|mommy|milf)\b/i,
+    terms: ["mom sfm", "mom 3d", "stepmom 3d", "mom gameplay", "stepmom sfm"]
+  },
+  rel_daughter: {
+    re: /\b(daughter|daughters|stepdaughter|step[\s_-]*daughter|granddaughter)\b/i,
+    terms: ["daughter 3d", "stepdaughter 3d", "daughter sfm", "daughter gameplay"]
+  },
+  rel_father: {
+    re: /\b(father|dad|dads|stepfather|stepdad|step[\s_-]*dad|step[\s_-]*father|daddy|dilf)\b/i,
+    terms: ["stepdad 3d", "daddy 3d", "father 3d", "dad 3d", "dad sfm"]
+  },
+  rel_aunt: {
+    re: /\b(aunt|aunts|auntie|aunty|stepaunt|step[\s_-]*aunt)\b/i,
+    terms: ["aunt cass 3d", "aunt 3d", "aunt sfm", "aunt gameplay"]
+  },
+  rel_grandma: {
+    re: /\b(grandma|grandmother|granny|grannies|gilf)\b/i,
+    terms: ["grandma 3d", "granny 3d", "grandma gameplay", "grandmother 3d"]
+  },
+  rel_grandpa: {
+    re: /\b(grandpa|grandfather|grand[\s_-]*pa|grandad)\b/i,
+    terms: ["grandpa 3d", "grandfather 3d", "grandpa gameplay"]
+  },
+  rel_son: {
+    re: /\b(son|sons|stepson|step[\s_-]*son|grandson)\b/i,
+    terms: ["stepson 3d", "son 3d", "stepson sfm", "son gameplay"]
+  },
+  rel_other: {
+    re: /\b(uncle|niece|nephew|step[\s_-]*uncle|step[\s_-]*niece|step[\s_-]*nephew)\b/i,
+    terms: ["uncle 3d", "niece 3d", "nephew 3d", "uncle sfm", "niece sfm"]
+  }
+};
 async function get3DPostsForFilter(ctx, filter, page) {
   var baseUrl = ctx.baseUrl;
   var axios = ctx.axios;
@@ -1718,28 +1765,22 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var signal = ctx.signal;
   var kvStore = ctx.kvStore;
   if (filter === "homepage" || !filter) {
-    var homeTerms = XV_3D_HOME_TERMS.slice();
-    for (var hi = 0; hi < THREE_D_KEYWORD_STRINGS.length; hi++) {
-      var kw = THREE_D_KEYWORD_STRINGS[hi];
-      if (homeTerms.indexOf(kw) === -1) homeTerms.push(kw);
-    }
+    var deadHubs = {};
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_home_v3",
+      query: "xvideos_3d_home_v4",
       page,
-      terms: homeTerms,
+      terms: XV_3D_HOME_HUBS,
       shouldStop: function() {
         return Boolean(signal && signal.aborted);
       },
+      shouldRetireTerm: function(term) {
+        return Boolean(deadHubs[term]);
+      },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
-        var targetUrl;
-        if (term.indexOf("tag:") === 0) {
-          var slug = term.slice(4);
-          targetUrl = pageIndex > 0 ? baseUrl + "/tags/" + encodeURIComponent(slug) + "/" + pageIndex + "/" : baseUrl + "/tags/" + encodeURIComponent(slug) + "/";
-        } else {
-          targetUrl = baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
-        }
+        var slug = term.slice(4);
+        var targetUrl = pageIndex > 0 ? baseUrl + "/tags/" + encodeURIComponent(slug) + "/" + pageIndex + "/" : baseUrl + "/tags/" + encodeURIComponent(slug) + "/";
         return parseVideoGrid({
           url: targetUrl,
           baseUrl,
@@ -1747,45 +1788,31 @@ async function get3DPostsForFilter(ctx, filter, page) {
           cheerio,
           commonHeaders,
           signal,
-          kvStore
+          kvStore,
+          onNotFound: function() {
+            deadHubs[term] = true;
+          },
+          onEmpty: function() {
+            deadHubs[term] = true;
+          }
         });
       }
     });
   }
-  var category = getCategory(filter);
-  var queries = category && category.xvideosQueries ? category.xvideosQueries : [];
-  if (queries.length === 0) {
-    queries = [filter.replace(/^rel_/, "")];
-  }
-  var catTerms = [];
-  var seenCatTerms = {};
-  var pushTerm = function(q, qual) {
-    var cleanQ = String(q || "").replace(/\+/g, " ").trim();
-    if (!cleanQ) return;
-    var combined = cleanQ + " " + qual;
-    if (!seenCatTerms[combined]) {
-      seenCatTerms[combined] = true;
-      catTerms.push(combined);
-    }
-  };
-  var headQueries = queries.slice(0, 3);
-  for (var qi0 = 0; qi0 < headQueries.length; qi0++) {
-    for (var ki0 = 0; ki0 < XV_3D_CAT_QUALIFIERS.length; ki0++) {
-      pushTerm(headQueries[qi0], XV_3D_CAT_QUALIFIERS[ki0]);
-    }
-  }
-  for (var ki = 0; ki < XV_3D_CAT_QUALIFIERS.length; ki++) {
-    for (var qi = 3; qi < queries.length; qi++) {
-      pushTerm(queries[qi], XV_3D_CAT_QUALIFIERS[ki]);
-    }
-  }
+  var spec = XV_3D_CAT_SPECS[filter];
+  var catTerms = spec ? spec.terms : [filter.replace(/^rel_/, "") + " 3d", filter.replace(/^rel_/, "") + " sfm"];
+  var catRe = spec ? spec.re : null;
+  var deadCatTerms = {};
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_3d_cat_v3_" + filter,
+    query: "xvideos_3d_cat_v4_" + filter,
     page,
     terms: catTerms,
     shouldStop: function() {
       return Boolean(signal && signal.aborted);
+    },
+    shouldRetireTerm: function(term) {
+      return Boolean(deadCatTerms[term]);
     },
     fetchTermPage: function(term, sp) {
       var pageIndex = Math.max(0, sp - 1);
@@ -1797,7 +1824,15 @@ async function get3DPostsForFilter(ctx, filter, page) {
         cheerio,
         commonHeaders,
         signal,
-        kvStore
+        kvStore,
+        filter3D: true,
+        filterCatRe: catRe,
+        onNotFound: function() {
+          deadCatTerms[term] = true;
+        },
+        onEmpty: function() {
+          deadCatTerms[term] = true;
+        }
       });
     }
   });
@@ -1972,17 +2007,31 @@ var getSearchPostsImpl = async function(params) {
   var normQuery = rawQ.toLowerCase().replace(/\s+/g, " ");
   var threeDOn = await is3DOn(kvStore);
   if (threeDOn) {
-    var terms = THREE_D_KEYWORD_STRINGS.map(function(kw) {
-      return normQuery + " " + kw;
+    var eff3DQ = /\bincest\b/i.test(normQuery) ? normQuery.replace(/\bincest\b/gi, "taboo").replace(/\s+/g, " ").trim() : normQuery;
+    var qWords = eff3DQ.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(function(w) {
+      return w.length >= 2;
     });
-    var hit3DNotFound = false;
+    var queryFilterRe = null;
+    if (qWords.length > 0) {
+      var lookaheads = qWords.map(function(w) {
+        var esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        return "(?=.*\\b" + esc + ")";
+      }).join("");
+      queryFilterRe = new RegExp(lookaheads, "i");
+    }
+    var terms = [eff3DQ, eff3DQ + " 3d", eff3DQ + " sfm", eff3DQ + " gameplay"];
+    var dead3DTerms = {};
+    var plain3DEmpty = false;
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d:" + normQuery,
+      query: "xvideos_3d_v4:" + normQuery,
       page,
       terms,
       shouldStop: function() {
-        return hit3DNotFound || Boolean(signal && signal.aborted);
+        return plain3DEmpty || Boolean(signal && signal.aborted);
+      },
+      shouldRetireTerm: function(term) {
+        return Boolean(dead3DTerms[term]);
       },
       fetchTermPage: function(term, sp) {
         var pageIndex = Math.max(0, sp - 1);
@@ -1995,8 +2044,15 @@ var getSearchPostsImpl = async function(params) {
           commonHeaders,
           signal,
           kvStore,
+          filter3D: true,
+          filterCatRe: queryFilterRe,
           onNotFound: function() {
-            hit3DNotFound = true;
+            dead3DTerms[term] = true;
+            if (term === eff3DQ && sp === 1) plain3DEmpty = true;
+          },
+          onEmpty: function() {
+            dead3DTerms[term] = true;
+            if (term === eff3DQ && sp === 1) plain3DEmpty = true;
           }
         });
       }
