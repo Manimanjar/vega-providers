@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.15
+// @vega-version 2.4.16
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -120,13 +120,8 @@ function raceStreamMirrors(candidateBases, pathPart, axios, commonHeaders, ua, s
     }
   });
 }
-var getStream = async function({
-  link,
-  type,
-  signal,
-  providerContext,
-  isDownload
-}) {
+var getStream = async function(params) {
+  const { link, signal, providerContext, isDownload } = params || {};
   const { axios, commonHeaders, kvStore } = providerContext || {};
   if (!axios || !link) return [];
   const baseUrl = await getBase(kvStore, axios);

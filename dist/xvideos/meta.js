@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.15
+// @vega-version 2.4.16
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -625,11 +625,8 @@ function parseDurationSeconds(text) {
   if (sMatch) sec += parseInt(sMatch[1], 10);
   return sec;
 }
-var getMeta = async function({
-  link,
-  signal,
-  providerContext
-}) {
+var getMeta = async function(params) {
+  const { link, signal, providerContext } = params || {};
   const { axios, cheerio, commonHeaders, kvStore } = providerContext || {};
   if (!axios || !cheerio || !link) {
     return { title: "XVideos Video", type: "movie", linkList: [] };
@@ -699,7 +696,8 @@ var getMeta = async function({
     $(
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_, el) => {
-      const name = $(el).clone().find(".count, .user-subscribe").remove().end().text().trim().replace(/\s*\d+[kM]?$/, "");
+      const $el = $(el);
+      const name = (typeof $el.clone === "function" ? $el.clone().find(".count, .user-subscribe").remove().end().text() : $el.text().replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, "")).trim().replace(/\s*\d+[kM]?$/, "");
       if (name && !cast.includes(name)) {
         cast.push(name);
       }
