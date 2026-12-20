@@ -182,15 +182,12 @@ function parseDurationSeconds(text: string): number {
   return sec;
 }
 
-export const getMeta = async function ({
-  link,
-  signal,
-  providerContext,
-}: {
+export const getMeta = async function (params: {
   link: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
+  const { link, signal, providerContext } = params || ({} as any);
   const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
   if (!axios || !cheerio || !link) {
     return { title: "XVideos Video", type: "movie", linkList: [] };
@@ -285,12 +282,10 @@ export const getMeta = async function ({
     $(
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_: any, el: any) => {
-      const name = $(el)
-        .clone()
-        .find(".count, .user-subscribe")
-        .remove()
-        .end()
-        .text()
+      const $el = $(el);
+      const name = (typeof $el.clone === "function"
+        ? $el.clone().find(".count, .user-subscribe").remove().end().text()
+        : $el.text().replace(/\b\d+(?:[.,]\d+)?[kKmM]?\b/g, ""))
         .trim()
         .replace(/\s*\d+[kM]?$/, "");
       if (name && !cast.includes(name)) {

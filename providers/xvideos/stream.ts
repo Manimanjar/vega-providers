@@ -118,19 +118,14 @@ function raceStreamMirrors(
   });
 }
 
-export const getStream = async function ({
-  link,
-  type,
-  signal,
-  providerContext,
-  isDownload,
-}: {
+export const getStream = async function (params: {
   link: string;
   type: string;
   signal?: AbortSignal;
   providerContext: ProviderContext;
   isDownload?: boolean;
 }): Promise<Stream[]> {
+  const { link, signal, providerContext, isDownload } = params || ({} as any);
   const { axios, commonHeaders, kvStore } = providerContext || ({} as any);
   if (!axios || !link) return [];
   const baseUrl = await getBase(kvStore, axios);
