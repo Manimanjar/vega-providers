@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.14
+// @vega-version 2.4.15
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -604,7 +604,12 @@ function decodeHtmlEntities(input) {
   return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, (full, ent) => {
     if (ent[0] === "#") {
       const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : full;
+      if (!Number.isFinite(code) || code <= 0 || code > 1114111) return full;
+      try {
+        return typeof String.fromCodePoint === "function" ? String.fromCodePoint(code) : code <= 65535 ? String.fromCharCode(code) : full;
+      } catch (e) {
+        return full;
+      }
     }
     return named[ent] ?? named[ent.toLowerCase()] ?? full;
   });
