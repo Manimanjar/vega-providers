@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.17
+// @vega-version 2.4.18
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1545,7 +1545,7 @@ async function parseVideoGrid(options) {
       if (signal && signal.aborted) break;
       var notFound = false;
       var rateLimited = false;
-      for (var attempt = 0; attempt < 2; attempt++) {
+      for (var attempt = 0; attempt < 3; attempt++) {
         try {
           res = await axios.get(targetUrl, {
             timeout: 1e4,
@@ -1571,9 +1571,9 @@ async function parseVideoGrid(options) {
           }
           if (status === 429) {
             rateLimited = true;
-            if (attempt === 0) {
+            if (attempt < 2) {
               await new Promise(function(resolve) {
-                setTimeout(resolve, 1500);
+                setTimeout(resolve, attempt === 0 ? 1800 : 3200);
               });
               continue;
             }
@@ -1594,7 +1594,8 @@ async function parseVideoGrid(options) {
     if (signal && signal.aborted) return [];
     if (!res) throw lastErr || new Error("no response from any mirror");
     updateLearnedDomain(res, activeBase, kvStore);
-    var html = res.data;
+    var html = res && typeof res.data === "string" ? res.data : "";
+    if (!html) return [];
     var $ = cheerio.load(html);
     var posts = [];
     var seenVideoIds = /* @__PURE__ */ new Set();
@@ -1904,7 +1905,7 @@ var getPostsImpl = async function(params) {
     }
     var fetchTermPage = async function(tp) {
       var pageIndex2 = Math.max(0, tp - 1);
-      var batchSize = 3;
+      var batchSize = 1;
       var numBatches = Math.max(1, Math.ceil(queries.length / batchSize));
       var batchIdx = pageIndex2 % numBatches;
       var sitePage = Math.floor(pageIndex2 / numBatches);
@@ -1930,6 +1931,22 @@ var getPostsImpl = async function(params) {
           });
         }
       }
+      if (termResults.length === 0 || termResults[0] && termResults[0].length === 0) {
+        var nextIdx = (batchIdx + 1) % queries.length;
+        if (nextIdx !== batchIdx && !(signal && signal.aborted)) {
+          var fbUrl = baseUrl + "/?k=" + encodeURIComponent(queries[nextIdx]) + "&p=" + sitePage;
+          var fbGrid = await parseVideoGrid({
+            url: fbUrl,
+            baseUrl,
+            axios,
+            cheerio,
+            commonHeaders,
+            signal,
+            kvStore
+          });
+          if (fbGrid && fbGrid.length > 0) termResults.push(fbGrid);
+        }
+      }
       var merged = interleavePosts(termResults);
       merged.sort(function(a, b) {
         return compareTitle(a.title || "", b.title || "");
@@ -1938,7 +1955,7 @@ var getPostsImpl = async function(params) {
     };
     return getPooledCategoryPage({
       kvStore,
-      filter: "xvideos_v2_" + filter,
+      filter: "xvideos_v3_" + filter,
       page,
       fetchTermPage
     });
@@ -2078,7 +2095,7 @@ var getSearchPostsImpl = async function(params) {
   };
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_v2:" + normQuery,
+    query: "xvideos_v3:" + normQuery,
     page,
     fetchSitePage,
     shouldStop: function() {
