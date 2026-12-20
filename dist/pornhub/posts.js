@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.11
+// @vega-version 2.4.12
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -786,14 +786,6 @@ function normalizeLink(link) {
 function normalizeText(s) {
   return String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
 }
-function phraseIn(haystackNorm, termNorm) {
-  if (!termNorm) return false;
-  if (haystackNorm === termNorm) return true;
-  if (haystackNorm.indexOf(termNorm + " ") === 0) return true;
-  var endIdx = haystackNorm.lastIndexOf(" " + termNorm);
-  if (endIdx !== -1 && endIdx === haystackNorm.length - termNorm.length - 1) return true;
-  return haystackNorm.indexOf(" " + termNorm + " ") !== -1;
-}
 function buildCategoryTerms() {
   var out = [];
   var categories = categories_config_default && categories_config_default.categories || [];
@@ -909,86 +901,6 @@ function buildCategoryTerms() {
   return out;
 }
 var CATEGORY_TERMS = buildCategoryTerms();
-var COUSIN_OTHER_PHRASES = [
-  "cousin brother",
-  "cousin bro",
-  "cousin stepbrother",
-  "cousin step brother",
-  "cousin stepbro",
-  "cousin step bro",
-  "cousin dad",
-  "cousin father",
-  "cousin stepdad",
-  "cousin stepfather",
-  "cousin daddy",
-  "cousin mom",
-  "cousin mother",
-  "cousin stepmom",
-  "cousin stepmother",
-  "cousin daughter",
-  "cousin stepdaughter",
-  "cousin aunt",
-  "cousin auntie",
-  "cousin aunty",
-  "cousin stepaunt",
-  "cousin uncle",
-  "cousin nephew",
-  "cousin niece",
-  "cousin son"
-];
-function hasCousinOtherPhrase(text) {
-  var norm = normalizeText(text);
-  if (!norm) return false;
-  for (var i = 0; i < COUSIN_OTHER_PHRASES.length; i++) {
-    if (phraseIn(norm, COUSIN_OTHER_PHRASES[i])) return true;
-  }
-  return false;
-}
-function matchesRelationWords(text, words, filter) {
-  var norm = normalizeText(text);
-  if (!norm) return false;
-  var skipBareCousin = filter === "rel_sister" && hasCousinOtherPhrase(norm);
-  for (var i = 0; i < words.length; i++) {
-    var term = normalizeText(words[i]);
-    if (!term) continue;
-    if (skipBareCousin && term === "cousin") continue;
-    if (phraseIn(norm, term)) return true;
-  }
-  return false;
-}
-function searchTermsFor(filter, site, maxN) {
-  var n = maxN || 3;
-  var categories = categories_config_default && categories_config_default.categories || [];
-  for (var i = 0; i < categories.length; i++) {
-    var c = categories[i];
-    if (c.filter !== filter) continue;
-    var raw = site === "xvideos" ? c.xvideosQueries || [] : c.rule34Tags || [];
-    var out = [];
-    var seen = {};
-    for (var j = 0; j < raw.length && out.length < n; j++) {
-      var t = String(raw[j] || "").replace(/\+/g, " ").trim();
-      if (!t) continue;
-      var key = t.toLowerCase();
-      if (seen[key]) continue;
-      seen[key] = true;
-      out.push(t);
-    }
-    return out;
-  }
-  return [];
-}
-function classifyRelation(title, tagText) {
-  var out = [];
-  for (var i = 0; i < CATEGORY_TERMS.length; i++) {
-    var cat = CATEGORY_TERMS[i];
-    if (cat.filter === "homepage") continue;
-    if (cat.terms.length === 0) continue;
-    if (matchesRelationWords(title, cat.terms, cat.filter) || matchesRelationWords(tagText, cat.terms, cat.filter)) {
-      out.push(cat.filter);
-    }
-  }
-  return out;
-}
 function dedupePosts(posts) {
   var seen = {};
   var out = [];
@@ -1069,14 +981,6 @@ function keepLongEnough(posts) {
     var d = parsePostDurationSeconds(p);
     return d === 0 || d >= 120;
   });
-}
-function titleMatchesAnyKeyword(title) {
-  var norm = normalizeText(title);
-  if (!norm) return false;
-  for (var i = 0; i < THREE_D_KEYWORDS.length; i++) {
-    if (phraseIn(norm, normalizeText(THREE_D_KEYWORDS[i].kw))) return true;
-  }
-  return false;
 }
 
 // providers/series.ts
@@ -1571,7 +1475,19 @@ async function searchApi(query, page, opts) {
   var kvStore = opts.kvStore;
   if (signal && signal.aborted) return [];
   var mirrors = getDistinctMirrors(baseUrl);
-  var queryPart = query ? "search=" + encodeURIComponent(query) + "&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd" : "ordering=mostviewed&period=weekly&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
+  var filterTag = opts && opts.filterTag ? String(opts.filterTag).trim() : "";
+  var filter3D = !!(opts && opts.filter3D);
+  var filterCatRe = opts && opts.filterCatRe ? opts.filterCatRe : null;
+  var queryPart = "";
+  if (filterTag && query) {
+    queryPart = "tags[]=" + encodeURIComponent(filterTag) + "&search=" + encodeURIComponent(query) + "&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
+  } else if (filterTag) {
+    queryPart = "tags[]=" + encodeURIComponent(filterTag) + "&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
+  } else if (query) {
+    queryPart = "search=" + encodeURIComponent(query) + "&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
+  } else {
+    queryPart = "ordering=mostviewed&period=weekly&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
+  }
   var winner = null;
   var activeOrigin = baseUrl;
   for (var mi = 0; mi < mirrors.length && !winner; mi++) {
@@ -1653,6 +1569,8 @@ async function searchApi(query, page, opts) {
     seen[dedupeKey] = true;
     var title = decodeHtmlEntities(v.title || "").trim();
     if (!title) continue;
+    if (filter3D && !isReal3DVideo(v, title)) continue;
+    if (filterCatRe && !matchesVideoCategory(v, title, filterCatRe)) continue;
     var image = pickBestThumb(v);
     var durationSec = parseApiDuration(v.duration);
     if (durationSec > 0 && durationSec < 120) continue;
@@ -1730,95 +1648,136 @@ function getCategory(filter) {
     return category.filter === filter;
   });
 }
-function build3DContext(opts) {
-  return {
-    kvStore: opts.kvStore,
-    fetchGrid: function(keyword) {
-      return searchApi(keyword, 1, opts);
-    },
-    fetchCategory3D: async function(filter, pool) {
-      var terms = searchTermsFor(filter, "xvideos", 3);
-      if (terms.length === 0) return [];
-      var perTerm = await Promise.all(
-        terms.map(async function(term) {
-          var termResults = [];
-          for (var ki = 0; ki < 2; ki++) {
-            var kw = ki === 0 ? "3d" : "sfm";
-            var grid = await searchApi(term + " " + kw, 1, opts);
-            (grid || []).forEach(function(p) {
-              termResults.push(p);
-            });
-          }
-          return termResults;
-        })
-      );
-      var out = [];
-      var maxLen = 0;
-      for (var t = 0; t < perTerm.length; t++) maxLen = Math.max(maxLen, perTerm[t].length);
-      for (var i = 0; i < maxLen; i++) {
-        for (var t2 = 0; t2 < perTerm.length; t2++) {
-          if (perTerm[t2][i]) out.push(perTerm[t2][i]);
-        }
-      }
-      return out;
-    },
-    fetchRelationPool: async function(pool) {
-      var queries = ["taboo 3d", "taboo sfm", "stepfamily 3d", "stepfamily sfm", "family 3d", "family sfm", "cousin 3d", "cousin sfm"];
-      var groups = await Promise.all(
-        queries.map(function(q) {
-          return searchApi(q, 1, opts);
-        })
-      );
-      var out = {};
-      groups.forEach(function(g) {
-        (g || []).forEach(function(p) {
-          if (!p || !p.link) return;
-          if (!titleMatchesAnyKeyword(p.title) && classifyRelation(p.title, "").length === 0) return;
-          var filters = classifyRelation(p.title, "");
-          if (filters.length === 0) filters = ["incest"];
-          filters.forEach(function(f) {
-            if (!out[f]) out[f] = [];
-            out[f].push(p);
-          });
-        });
-      });
-      return out;
-    }
-  };
+var PH_3D_TAG_RE = /^(3d|3d[\s-]?animation|3d[\s-]?hentai|3d[\s-]?porn|3d[\s-]?cgi|3d[\s-]?sex|3d[\s-]?cartoon|3d[\s-]?model|3d[\s-]?art|3dx|sfm|source[\s-]?filmmaker|s2fm|blender|mmd|mikumikudance|cgi|koikatsu|honey[\s-]?select|virt[\s-]?a[\s-]?mate|vam|daz|daz3d|daz[\s-]?3d|unreal[\s-]?engine)$/i;
+var PH_3D_TITLE_RE = /\b(3d|sfm|source filmmaker|s2fm|blender|mmd|cgi|koikatsu|honey select|virt-?a-?mate|vam|daz3d|daz 3d|3dx|being a dik|treasure of nadia|lust epidemic|milfy city|freshwomen|wild life|subverse)\b/i;
+function isReal3DVideo(v, decodedTitle) {
+  var title = decodedTitle || String(v && v.title || "");
+  if (PH_3D_TITLE_RE.test(title)) return true;
+  var tags = v && Array.isArray(v.tags) ? v.tags : [];
+  for (var i = 0; i < tags.length; i++) {
+    var tName = String(tags[i] && tags[i].tag_name || tags[i] || "").trim();
+    if (PH_3D_TAG_RE.test(tName)) return true;
+  }
+  return false;
 }
-async function get3DPostsForFilter(ctx, filter, page, apiOpts) {
-  var kvStore = ctx && ctx.kvStore;
+function matchesVideoCategory(v, decodedTitle, re) {
+  if (!re) return true;
+  var parts = [decodedTitle || String(v && v.title || "")];
+  var tags = v && Array.isArray(v.tags) ? v.tags : [];
+  for (var i = 0; i < tags.length; i++) {
+    parts.push(String(tags[i] && tags[i].tag_name || tags[i] || ""));
+  }
+  return re.test(parts.join(" "));
+}
+var PH_3D_HOME_TAGS = [
+  "3d",
+  "3d-animation",
+  "3d-hentai",
+  "3d-porn",
+  "sfm",
+  "source-filmmaker",
+  "blender",
+  "mmd",
+  "koikatsu",
+  "virt-a-mate"
+];
+var PH_3D_CAT_SPECS = {
+  family: {
+    re: /\b(family|families|stepfamily|step family|incest|taboo)\b/i,
+    terms: ["search:family 3d", "search:stepfamily 3d", "tag:3d:family", "search:family sfm", "search:family blender"]
+  },
+  incest: {
+    re: /\b(incest|family|stepfamily|taboo)\b/i,
+    terms: ["search:taboo 3d", "search:family 3d", "search:stepfamily 3d", "tag:3d:taboo", "search:taboo sfm"]
+  },
+  rel_sister: {
+    re: /\b(sister|sisters|stepsister|stepsisters|stepsis|sis|cousin)\b/i,
+    terms: ["search:stepsister 3d", "search:sister 3d", "search:cousin 3d", "tag:3d:sister", "search:sister sfm", "search:sister blender"]
+  },
+  rel_brother: {
+    re: /\b(brother|brothers|stepbrother|stepbrothers|stepbro|bro)\b/i,
+    terms: ["search:stepbro 3d", "search:brother 3d", "search:stepbrother 3d", "search:brother sfm"]
+  },
+  rel_mom: {
+    re: /\b(mom|moms|mother|mothers|stepmom|stepmother|mommy|milf)\b/i,
+    terms: ["search:mom 3d", "search:stepmom 3d", "tag:3d:mom", "search:milf 3d", "search:mom sfm", "search:mom blender"]
+  },
+  rel_daughter: {
+    re: /\b(daughter|daughters|stepdaughter|granddaughter)\b/i,
+    terms: ["search:daughter 3d", "search:stepdaughter 3d", "tag:3d:daughter"]
+  },
+  rel_father: {
+    re: /\b(father|dad|dads|stepfather|stepdad|daddy|dilf)\b/i,
+    terms: ["tag:3d:daddy", "search:daddy 3d", "search:stepdad 3d", "tag:3d:dad", "tag:3d:stepdad"]
+  },
+  rel_aunt: {
+    re: /\b(aunt|aunts|auntie|aunty|stepaunt|step aunt)\b/i,
+    terms: ["search:aunt 3d", "search:auntie 3d", "search:aunt sfm"]
+  },
+  rel_grandma: {
+    re: /\b(grandma|grandmother|granny|grannies|gilf)\b/i,
+    terms: ["search:granny 3d", "tag:3d:grandma", "tag:3d:granny", "search:grandma animation"]
+  },
+  rel_grandpa: {
+    re: /\b(grandpa|grandfather|grandad|old man)\b/i,
+    terms: ["search:old man 3d hentai", "search:old man 3d", "search:grandpa 3d", "search:grandfather 3d"]
+  },
+  rel_son: {
+    re: /\b(son|sons|stepson|grandson)\b/i,
+    terms: ["search:stepson 3d", "search:son 3d", "tag:3d:son", "search:son sfm"]
+  },
+  rel_other: {
+    re: /\b(uncle|niece|nephew)\b/i,
+    terms: ["tag:3d:uncle", "tag:3d:nephew", "tag:3d-hentai:uncle", "tag:3d-hentai:nephew", "search:uncle 3d", "search:niece 3d", "search:nephew 3d"]
+  }
+};
+function run3DSpecTerm(term, sp, apiOpts, catRe) {
+  var opts = Object.assign({}, apiOpts, { filter3D: true, filterCatRe: catRe || null });
+  if (term.indexOf("tag:") === 0) {
+    var rest = term.slice(4);
+    var colon = rest.indexOf(":");
+    if (colon === -1) {
+      opts.filterTag = rest;
+      return searchApi("", sp, opts);
+    }
+    opts.filterTag = rest.slice(0, colon);
+    return searchApi(rest.slice(colon + 1), sp, opts);
+  }
+  var q = term.indexOf("search:") === 0 ? term.slice(7) : term;
+  return searchApi(q, sp, opts);
+}
+async function get3DPostsForFilter(filter, page, apiOpts) {
+  var kvStore = apiOpts && apiOpts.kvStore;
+  var signal = apiOpts && apiOpts.signal;
   if (filter === "homepage" || !filter) {
     return getPooledSearchPage({
       kvStore,
-      query: "pornhub_3d_home",
+      query: "pornhub_3d_home_v2",
       page,
-      terms: THREE_D_KEYWORD_STRINGS,
+      terms: PH_3D_HOME_TAGS.map(function(t) {
+        return "tag:" + t;
+      }),
+      shouldStop: function() {
+        return !!(signal && signal.aborted);
+      },
       fetchTermPage: function(term, sp) {
-        return searchApi(term, sp, apiOpts);
+        return run3DSpecTerm(term, sp, apiOpts, null);
       }
     });
   }
-  var category = getCategory(filter);
-  var queries = category && category.xvideosQueries ? category.xvideosQueries : [];
-  if (queries.length === 0) {
-    queries = [filter.replace(/^rel_/, "")];
-  }
-  var catTerms = [];
-  for (var qi = 0; qi < queries.length; qi++) {
-    var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
-    if (rawQ) {
-      catTerms.push(rawQ + " 3d");
-      catTerms.push(rawQ + " animation");
-    }
-  }
+  var spec = PH_3D_CAT_SPECS[filter];
+  var catTerms = spec ? spec.terms : ["tag:3d:" + filter.replace(/^rel_/, ""), "search:" + filter.replace(/^rel_/, "") + " 3d"];
+  var catRe = spec ? spec.re : null;
   return getPooledSearchPage({
     kvStore,
-    query: "pornhub_3d_cat_" + filter,
+    query: "pornhub_3d_cat_v2_" + filter,
     page,
     terms: catTerms,
+    shouldStop: function() {
+      return !!(signal && signal.aborted);
+    },
     fetchTermPage: function(term, sp) {
-      return searchApi(term, sp, apiOpts);
+      return run3DSpecTerm(term, sp, apiOpts, catRe);
     }
   });
 }
@@ -1855,14 +1814,7 @@ var getPostsImpl = async function(params) {
     hasOverride
   };
   if (await is3DOn(kvStore)) {
-    var threeDContext = build3DContext({
-      axios,
-      cheerio,
-      commonHeaders,
-      signal,
-      kvStore
-    });
-    return await get3DPostsForFilter(threeDContext, filter, page, apiOpts);
+    return await get3DPostsForFilter(filter, page, apiOpts);
   }
   if (category && category.mode === "keep_existing") {
     var famPosts = await searchApi("family", page, apiOpts);
@@ -1946,16 +1898,23 @@ var getSearchPostsImpl = async function(params) {
     kvStore
   };
   if (threeDOn) {
-    var terms = THREE_D_KEYWORD_STRINGS.map(function(kw) {
-      return normQuery + " " + kw;
-    });
+    var sTerms = [
+      "search:" + normQuery,
+      "tag:3d:" + normQuery,
+      "search:" + normQuery + " 3d",
+      "search:" + normQuery + " sfm",
+      "search:" + normQuery + " blender"
+    ];
     return getPooledSearchPage({
       kvStore,
-      query: "pornhub_3d:" + normQuery,
+      query: "pornhub_3d_v2:" + normQuery,
       page,
-      terms,
+      terms: sTerms,
+      shouldStop: function() {
+        return !!(signal && signal.aborted);
+      },
       fetchTermPage: function(term, sp) {
-        return searchApi(term, sp, apiOpts);
+        return run3DSpecTerm(term, sp, apiOpts, null);
       }
     });
   }
