@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.10
+// @vega-version 2.4.11
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1683,34 +1683,41 @@ async function searchApi(query, page, opts) {
     for (var fi = 0; fi < maxFix; fi += 6) {
       if (signal && signal.aborted) break;
       var batch = cdn77NeedsFix.slice(fi, fi + 6);
+      var thumbSizes = ["large_hd", "large", "medium", "large_hd"];
       await Promise.all(
         batch.map(async function(item) {
-          try {
-            var fixUrl = fixBase + "/webmasters/video_by_id?id=" + encodeURIComponent(item.viewkey) + "&thumbsize=large_hd";
-            var fixRes = await axios.get(fixUrl, {
-              headers: {
-                Accept: "application/json",
-                "User-Agent": "Mozilla/5.0"
-              },
-              signal,
-              timeout: 4e3
-            });
-            var fData = fixRes && fixRes.data;
-            if (typeof fData === "string") {
-              try {
-                fData = JSON.parse(fData);
-              } catch (e) {
-                fData = null;
+          for (var ti = 0; ti < thumbSizes.length; ti++) {
+            if (signal && signal.aborted) break;
+            try {
+              var fixUrl = fixBase + "/webmasters/video_by_id?id=" + encodeURIComponent(item.viewkey) + "&thumbsize=" + thumbSizes[ti];
+              var fixRes = await axios.get(fixUrl, {
+                headers: {
+                  Accept: "application/json",
+                  "User-Agent": "Mozilla/5.0"
+                },
+                signal,
+                timeout: 4e3
+              });
+              var fData = fixRes && fixRes.data;
+              if (typeof fData === "string") {
+                try {
+                  fData = JSON.parse(fData);
+                } catch (e) {
+                  fData = null;
+                }
               }
-            }
-            var vData = fData && fData.video;
-            if (vData) {
-              var resolvedImg = pickBestThumb(vData);
-              if (isGoodThumb(resolvedImg)) {
-                item.post.image = resolvedImg;
+              var vData = fData && fData.video;
+              if (vData) {
+                var resolvedImg = pickBestThumb(vData);
+                if (isGoodThumb(resolvedImg)) {
+                  item.post.image = resolvedImg;
+                  break;
+                }
               }
+            } catch (e) {
+              var st = e && e.response && e.response.status;
+              if (st === 404 || st === 410) break;
             }
-          } catch (e) {
           }
         })
       );
