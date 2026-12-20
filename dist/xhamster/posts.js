@@ -645,6 +645,8 @@ async function getPooledSearchPage(opts) {
   var shouldStop = opts.shouldStop;
   var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
+  var maxFetchesPerCall = typeof opts.maxFetchesPerCall === "number" && opts.maxFetchesPerCall > 0 ? Math.floor(opts.maxFetchesPerCall) : 0;
+  var fetchGapMs = typeof opts.fetchGapMs === "number" && opts.fetchGapMs > 0 ? Math.floor(opts.fetchGapMs) : 0;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
@@ -677,7 +679,12 @@ async function getPooledSearchPage(opts) {
     if (extraPosts.length > 0) {
       pool = dedupePosts(extraPosts.concat(pool));
     }
-    var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
+    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
+    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
+    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
+    var reqStart = isFirstServe ? maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE : pageStarts[page];
+    var wantEnd = isFirstServe ? maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE) : pageEnds[page] !== void 0 && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE;
+    var fetchesThisCall = 0;
     if (useTerms) {
       var nTerms = terms.length;
       if (!termPages || termPages.length !== nTerms) {
@@ -696,6 +703,7 @@ async function getPooledSearchPage(opts) {
       var emptyTermStreak = 0;
       while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
         var activeIdx = -1;
         for (var step = 0; step < nTerms; step++) {
           var cand = (curTermIdx + step) % nTerms;
@@ -705,16 +713,27 @@ async function getPooledSearchPage(opts) {
           }
         }
         if (activeIdx === -1) break;
+        if (fetchGapMs > 0 && fetchesThisCall > 0) {
+          try {
+            await new Promise(function(r) {
+              setTimeout(r, fetchGapMs);
+            });
+          } catch (e) {
+          }
+          if (typeof shouldStop === "function" && shouldStop()) break;
+        }
         var currentTerm = terms[activeIdx];
         var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        fetchesThisCall++;
         try {
           pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
         } catch (e) {
           pagePosts = [];
         }
         var retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
-        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop())) {
+        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop()) && !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)) {
+          fetchesThisCall++;
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -790,13 +809,10 @@ async function getPooledSearchPage(opts) {
         }
       }
     }
-    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
-    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
-    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
     var start;
     var end;
     if (isFirstServe) {
-      start = (page - 1) * PAGE;
+      start = reqStart;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -809,6 +825,8 @@ async function getPooledSearchPage(opts) {
       if (start + slice.length > nextStart) {
         nextStart = start + slice.length;
       }
+    } else if (isFirstServe && slice.length === 0) {
+      delete pageStarts[page];
     }
     await writeChunkedPool(kvStore, key, pool, {
       rr: useTerms ? 1 : 0,

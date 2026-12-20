@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.19
+// @vega-version 2.4.20
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -553,6 +553,8 @@ async function getPooledSearchPage(opts) {
   var shouldStop = opts.shouldStop;
   var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
+  var maxFetchesPerCall = typeof opts.maxFetchesPerCall === "number" && opts.maxFetchesPerCall > 0 ? Math.floor(opts.maxFetchesPerCall) : 0;
+  var fetchGapMs = typeof opts.fetchGapMs === "number" && opts.fetchGapMs > 0 ? Math.floor(opts.fetchGapMs) : 0;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
@@ -585,7 +587,12 @@ async function getPooledSearchPage(opts) {
     if (extraPosts.length > 0) {
       pool = dedupePosts(extraPosts.concat(pool));
     }
-    var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
+    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
+    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
+    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
+    var reqStart = isFirstServe ? maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE : pageStarts[page];
+    var wantEnd = isFirstServe ? maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE) : pageEnds[page] !== void 0 && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE;
+    var fetchesThisCall = 0;
     if (useTerms) {
       var nTerms = terms.length;
       if (!termPages || termPages.length !== nTerms) {
@@ -604,6 +611,7 @@ async function getPooledSearchPage(opts) {
       var emptyTermStreak = 0;
       while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
         var activeIdx = -1;
         for (var step = 0; step < nTerms; step++) {
           var cand = (curTermIdx + step) % nTerms;
@@ -613,16 +621,27 @@ async function getPooledSearchPage(opts) {
           }
         }
         if (activeIdx === -1) break;
+        if (fetchGapMs > 0 && fetchesThisCall > 0) {
+          try {
+            await new Promise(function(r) {
+              setTimeout(r, fetchGapMs);
+            });
+          } catch (e) {
+          }
+          if (typeof shouldStop === "function" && shouldStop()) break;
+        }
         var currentTerm = terms[activeIdx];
         var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        fetchesThisCall++;
         try {
           pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
         } catch (e) {
           pagePosts = [];
         }
         var retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
-        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop())) {
+        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop()) && !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)) {
+          fetchesThisCall++;
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -698,13 +717,10 @@ async function getPooledSearchPage(opts) {
         }
       }
     }
-    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
-    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
-    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
     var start;
     var end;
     if (isFirstServe) {
-      start = (page - 1) * PAGE;
+      start = reqStart;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -717,6 +733,8 @@ async function getPooledSearchPage(opts) {
       if (start + slice.length > nextStart) {
         nextStart = start + slice.length;
       }
+    } else if (isFirstServe && slice.length === 0) {
+      delete pageStarts[page];
     }
     await writeChunkedPool(kvStore, key, pool, {
       rr: useTerms ? 1 : 0,
@@ -1746,7 +1764,7 @@ var XV_3D_CAT_SPECS = {
   },
   rel_daughter: {
     re: /\b(daughter|daughters|stepdaughter|step[\s_-]*daughter|granddaughter)\b/i,
-    terms: ["daughter 3d", "stepdaughter 3d", "daughter sfm", "daughter gameplay"]
+    terms: ["daughter 3d", "stepdaughter 3d", "stepdaughter sfm", "daughter sfm", "daughter gameplay"]
   },
   rel_father: {
     re: /\b(father|dad|dads|stepfather|stepdad|step[\s_-]*dad|step[\s_-]*father|daddy|dilf)\b/i,
@@ -1770,7 +1788,7 @@ var XV_3D_CAT_SPECS = {
   },
   rel_other: {
     re: /\b(uncle|niece|nephew|step[\s_-]*uncle|step[\s_-]*niece|step[\s_-]*nephew)\b/i,
-    terms: ["uncle 3d", "niece 3d", "nephew 3d", "uncle sfm", "niece sfm"]
+    terms: ["uncle 3d", "niece 3d", "nephew 3d", "nephew gameplay", "uncle sfm", "niece sfm"]
   }
 };
 async function get3DPostsForFilter(ctx, filter, page) {
@@ -1784,9 +1802,11 @@ async function get3DPostsForFilter(ctx, filter, page) {
     var deadHubs = {};
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_home_v4",
+      query: "xvideos_3d_home_v5",
       page,
       terms: XV_3D_HOME_HUBS,
+      maxFetchesPerCall: 4,
+      fetchGapMs: 150,
       shouldStop: function() {
         return Boolean(signal && signal.aborted);
       },
@@ -1821,9 +1841,11 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var deadCatTerms = {};
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_3d_cat_v4_" + filter,
+    query: "xvideos_3d_cat_v5_" + filter,
     page,
     terms: catTerms,
+    maxFetchesPerCall: 6,
+    fetchGapMs: 150,
     shouldStop: function() {
       return Boolean(signal && signal.aborted);
     },
@@ -2058,9 +2080,11 @@ var getSearchPostsImpl = async function(params) {
     var plain3DEmpty = false;
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_v4:" + normQuery,
+      query: "xvideos_3d_v5:" + normQuery,
       page,
       terms,
+      maxFetchesPerCall: 6,
+      fetchGapMs: 150,
       shouldStop: function() {
         return plain3DEmpty || Boolean(signal && signal.aborted);
       },
