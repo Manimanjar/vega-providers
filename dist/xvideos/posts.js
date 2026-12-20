@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.13
+// @vega-version 2.4.14
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -563,29 +563,60 @@ async function getPooledSearchPage(opts) {
     var fetchedPages = 0;
     var curTermIdx = 0;
     var curTermPage = 1;
+    var termPages = null;
+    var termEmpty = null;
+    var termDup = null;
+    var termDone = null;
     var nextStart = 0;
-    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts)) {
+    var useTerms = Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function";
+    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts) && (!useTerms || loaded.meta.rr === 1)) {
       cached = loaded.meta;
       pool = loaded.posts;
       fetchedPages = loaded.meta.fetchedPages || 0;
       curTermIdx = typeof loaded.meta.curTermIdx === "number" ? loaded.meta.curTermIdx : 0;
       curTermPage = typeof loaded.meta.curTermPage === "number" ? loaded.meta.curTermPage : 1;
+      termPages = Array.isArray(loaded.meta.termPages) ? loaded.meta.termPages.slice() : null;
+      termEmpty = Array.isArray(loaded.meta.termEmpty) ? loaded.meta.termEmpty.slice() : null;
+      termDup = Array.isArray(loaded.meta.termDup) ? loaded.meta.termDup.slice() : null;
+      termDone = Array.isArray(loaded.meta.termDone) ? loaded.meta.termDone.slice() : null;
       nextStart = loaded.meta.nextStart || 0;
     }
     if (extraPosts.length > 0) {
       pool = dedupePosts(extraPosts.concat(pool));
     }
     var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
-    if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
-      var emptyStreak = 0;
+    if (useTerms) {
+      var nTerms = terms.length;
+      if (!termPages || termPages.length !== nTerms) {
+        termPages = [];
+        termEmpty = [];
+        termDup = [];
+        termDone = [];
+        for (var ti = 0; ti < nTerms; ti++) {
+          termPages.push(1);
+          termEmpty.push(0);
+          termDup.push(0);
+          termDone.push(false);
+        }
+        curTermIdx = 0;
+      }
       var emptyTermStreak = 0;
-      var dupStreak = 0;
-      while (pool.length < wantEnd && curTermIdx < terms.length) {
+      while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
-        var currentTerm = terms[curTermIdx];
+        var activeIdx = -1;
+        for (var step = 0; step < nTerms; step++) {
+          var cand = (curTermIdx + step) % nTerms;
+          if (!termDone[cand]) {
+            activeIdx = cand;
+            break;
+          }
+        }
+        if (activeIdx === -1) break;
+        var currentTerm = terms[activeIdx];
+        var reqPage = termPages[activeIdx];
         var pagePosts = [];
         try {
-          pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
+          pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
         } catch (e) {
           pagePosts = [];
         }
@@ -594,41 +625,34 @@ async function getPooledSearchPage(opts) {
             await new Promise(function(r) {
               setTimeout(r, 400);
             });
-            pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
+            pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
           } catch (e) {
             pagePosts = [];
           }
         }
         if (typeof shouldStop === "function" && shouldStop()) break;
+        termPages[activeIdx] = reqPage + 1;
+        curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
-          emptyStreak++;
-          if (emptyStreak >= 2) {
-            emptyStreak = 0;
+          termEmpty[activeIdx]++;
+          if (termEmpty[activeIdx] >= 2) {
+            termDone[activeIdx] = true;
             emptyTermStreak++;
-            curTermIdx++;
-            curTermPage = 1;
-            dupStreak = 0;
             if (pool.length === 0 && emptyTermStreak >= 4) break;
-            continue;
-          } else {
-            curTermPage++;
-            continue;
           }
+          continue;
         }
-        emptyStreak = 0;
+        termEmpty[activeIdx] = 0;
         emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
-        curTermPage++;
         if (pool.length === before) {
-          dupStreak++;
-          if (dupStreak >= 8) {
-            dupStreak = 0;
-            curTermIdx++;
-            curTermPage = 1;
+          termDup[activeIdx]++;
+          if (termDup[activeIdx] >= 8) {
+            termDone[activeIdx] = true;
           }
         } else {
-          dupStreak = 0;
+          termDup[activeIdx] = 0;
         }
       }
     } else if (typeof fetchSitePage === "function") {
@@ -692,9 +716,14 @@ async function getPooledSearchPage(opts) {
       }
     }
     await writeChunkedPool(kvStore, key, pool, {
+      rr: useTerms ? 1 : 0,
       fetchedPages,
       curTermIdx,
       curTermPage,
+      termPages,
+      termEmpty,
+      termDup,
+      termDone,
       nextStart,
       pageStarts,
       pageEnds,
@@ -1670,7 +1699,7 @@ async function get3DPostsForFilter(ctx, filter, page) {
     }
     return getPooledSearchPage({
       kvStore,
-      query: "xvideos_3d_home_v2",
+      query: "xvideos_3d_home_v3",
       page,
       terms: homeTerms,
       shouldStop: function() {
@@ -1704,21 +1733,29 @@ async function get3DPostsForFilter(ctx, filter, page) {
   }
   var catTerms = [];
   var seenCatTerms = {};
+  var pushTerm = function(q, qual) {
+    var cleanQ = String(q || "").replace(/\+/g, " ").trim();
+    if (!cleanQ) return;
+    var combined = cleanQ + " " + qual;
+    if (!seenCatTerms[combined]) {
+      seenCatTerms[combined] = true;
+      catTerms.push(combined);
+    }
+  };
+  var headQueries = queries.slice(0, 3);
+  for (var qi0 = 0; qi0 < headQueries.length; qi0++) {
+    for (var ki0 = 0; ki0 < XV_3D_CAT_QUALIFIERS.length; ki0++) {
+      pushTerm(headQueries[qi0], XV_3D_CAT_QUALIFIERS[ki0]);
+    }
+  }
   for (var ki = 0; ki < XV_3D_CAT_QUALIFIERS.length; ki++) {
-    var qual = XV_3D_CAT_QUALIFIERS[ki];
-    for (var qi = 0; qi < queries.length; qi++) {
-      var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
-      if (!rawQ) continue;
-      var combined = rawQ + " " + qual;
-      if (!seenCatTerms[combined]) {
-        seenCatTerms[combined] = true;
-        catTerms.push(combined);
-      }
+    for (var qi = 3; qi < queries.length; qi++) {
+      pushTerm(queries[qi], XV_3D_CAT_QUALIFIERS[ki]);
     }
   }
   return getPooledSearchPage({
     kvStore,
-    query: "xvideos_3d_cat_v2_" + filter,
+    query: "xvideos_3d_cat_v3_" + filter,
     page,
     terms: catTerms,
     shouldStop: function() {
