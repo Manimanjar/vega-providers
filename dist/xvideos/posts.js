@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1184,13 +1184,46 @@ function formatDuration(totalSeconds) {
   var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
   return (h > 0 ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 }
+function normalizeXvideosThumb(raw) {
+  var url = String(raw || "").trim();
+  if (!url) return "";
+  if (url.indexOf("data:") === 0 || url.indexOf("lightbox-blank.gif") !== -1) return "";
+  if (url.indexOf("//") === 0) url = "https:" + url;
+  url = url.replace(/THUMBNUM/g, "1");
+  return url;
+}
+function pickBestSrcset(srcset) {
+  var raw = String(srcset || "").trim();
+  if (!raw) return "";
+  var parts = raw.split(",");
+  var bestUrl = "";
+  var bestScore = -1;
+  for (var i = 0; i < parts.length; i++) {
+    var tokens = parts[i].trim().split(/\s+/);
+    var u = tokens[0] || "";
+    if (!u) continue;
+    var desc = tokens[1] || "";
+    var score = parseFloat(desc) || i + 1;
+    if (score >= bestScore) {
+      bestScore = score;
+      bestUrl = u;
+    }
+  }
+  return bestUrl;
+}
+function extractVideoIdKey(link) {
+  var s = String(link || "");
+  var m = s.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
+  if (m) return "id:" + (m[1] || m[2]).toLowerCase();
+  return s.split("#")[0].replace(/\/+$/, "").toLowerCase();
+}
 async function getBase(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         var cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -1294,10 +1327,11 @@ function interleavePosts(groups) {
     if (!post || !post.link) {
       return false;
     }
-    if (seen.has(post.link)) {
+    var key = extractVideoIdKey(post.link);
+    if (!key || seen.has(key)) {
       return false;
     }
-    seen.add(post.link);
+    seen.add(key);
     return true;
   });
 }
@@ -1331,6 +1365,8 @@ async function parseVideoGrid(options) {
         targetUrl = currentBase + parsedTarget.pathname + parsedTarget.search;
       } catch (e) {
       }
+      if (signal && signal.aborted) break;
+      var notFound = false;
       for (var attempt = 0; attempt < 2; attempt++) {
         try {
           res = await axios.get(targetUrl, {
@@ -1348,8 +1384,13 @@ async function parseVideoGrid(options) {
           break;
         } catch (e) {
           lastErr = e;
+          if (signal && signal.aborted) break;
           var status = e && e.response && e.response.status;
           var code = e && e.code;
+          if (status === 404 || status === 410) {
+            notFound = true;
+            break;
+          }
           if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
             await new Promise(function(resolve) {
               setTimeout(resolve, status === 429 ? 1200 : 250);
@@ -1359,6 +1400,7 @@ async function parseVideoGrid(options) {
           break;
         }
       }
+      if (notFound || signal && signal.aborted) break;
       if (res && res.status === 200) break;
     }
     if (!res) throw lastErr || new Error("no response from any mirror");
@@ -1377,7 +1419,7 @@ async function parseVideoGrid(options) {
         rawTitle = cloned.text().trim();
       }
       var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || $el.find("a").first().attr("href") || "";
-      if (!rawHref) return;
+      if (!rawHref || rawHref === "#" || !/\/video(?:\.|\/)/i.test(rawHref)) return;
       if (!rawTitle || /^(?:1080p?|720p?|480p?|4k|hd|cc|sd)(?:\s*(?:cc|hd))*$/i.test(rawTitle.trim())) {
         var parts = rawHref.split("/").filter(Boolean);
         var slug = parts[parts.length - 1] || "";
@@ -1390,8 +1432,7 @@ async function parseVideoGrid(options) {
       }
       seenVideoIds.add(videoId);
       var img = $el.find("img").first();
-      var rawSrcset = (img.attr("data-srcset") || "").split(",")[0].trim().split(/\s+/)[0];
-      var image = img.attr("data-src") || rawSrcset || img.attr("src") || "";
+      var image = normalizeXvideosThumb(img.attr("data-src")) || normalizeXvideosThumb(pickBestSrcset(img.attr("data-srcset"))) || normalizeXvideosThumb(img.attr("src")) || "";
       var duration = $el.find(".duration, .video-duration").first().text().trim();
       var durationSec = 0;
       if (duration) {
@@ -1501,6 +1542,7 @@ async function get3DPostsForFilter(ctx, filter, page) {
   });
 }
 var getPostsImpl = async function(params) {
+  if (!params) return [];
   var filter = params.filter;
   var page = params.page;
   var signal = params.signal;
@@ -1622,7 +1664,9 @@ var getPostsImpl = async function(params) {
     targetUrl = baseUrl + filter + "&p=" + pageIndex;
   } else {
     var pageIndex = Math.max(0, page - 1);
-    targetUrl = pageIndex > 0 ? baseUrl + filter + pageIndex + "/" : baseUrl + filter;
+    var normPath = filter.startsWith("/") ? filter : "/" + filter;
+    normPath = normPath.replace(/\/+$/, "") + "/";
+    targetUrl = pageIndex > 0 ? baseUrl + normPath + pageIndex + "/" : baseUrl + normPath;
   }
   var fallbackPosts = await parseVideoGrid({
     url: targetUrl,
@@ -1640,6 +1684,7 @@ var getPosts = async function(params) {
   return groupSeriesPosts(keepLongEnough(posts || []));
 };
 var getSearchPostsImpl = async function(params) {
+  if (!params) return [];
   var searchQuery = params.searchQuery;
   var page = params.page;
   var signal = params.signal;

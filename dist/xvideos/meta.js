@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.7
+// @vega-version 2.4.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -256,9 +256,12 @@ async function fetchSeriesParts(opts) {
             rawTitle = cloned.text().trim();
           }
           var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || "";
-          if (!rawHref || !rawTitle) return;
+          if (!rawHref || !rawTitle || !/\/video(?:\.|\/)/i.test(rawHref)) return;
           var img = $el.find("img").first();
-          var image = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          var rawImg = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          rawImg = String(rawImg).split(",")[0].trim().split(/\s+/)[0];
+          if (rawImg.indexOf("data:") === 0 || rawImg.indexOf("lightbox-blank.gif") !== -1) rawImg = "";
+          var image = rawImg.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
           var durText = $el.find(".duration, .video-duration").first().text().trim();
           var durSec3 = 0;
           var mm = durText.match(/(\d+)\s*min/i);
@@ -378,7 +381,7 @@ async function getBase(kvStore, axios) {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
         const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
+        if (/^https?:\/\//i.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
           return cleanCustom;
         }
       }
@@ -394,13 +397,6 @@ async function getBase(kvStore, axios) {
   }
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {
-    }
-    try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
@@ -410,10 +406,17 @@ async function getBase(kvStore, axios) {
       }
     } catch (e) {
     }
+    try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      if (learned && typeof learned === "string" && learned.startsWith("http")) {
+        return learned.replace(/\/+$/, "");
+      }
+    } catch (e) {
+    }
   }
   return DEFAULT_BASE_URL;
 }
-function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, maxAttemptsPerMirror = 3) {
+function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, maxAttemptsPerMirror = 2) {
   return new Promise((resolve) => {
     let resolved = false;
     let pending = candidateBases.length;
@@ -422,7 +425,11 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
       return;
     }
     const attemptMirror = (curBase, attempt) => {
-      if (resolved) return;
+      if (resolved || signal?.aborted) {
+        pending--;
+        if (pending === 0 && !resolved) resolve(null);
+        return;
+      }
       const targetUrl = `${curBase}${pathPart}`;
       axios.get(targetUrl, {
         headers: {
@@ -437,9 +444,9 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
       }).then((res) => {
         if (resolved) return;
         const html = typeof res.data === "string" ? res.data : "";
-        if (html.includes("html5player") || html.length > 500) {
+        if (html.includes("html5player.setVideo")) {
           resolved = true;
-          const finalUrl = res.request?.res?.responseUrl || targetUrl;
+          const finalUrl = res.request?.responseURL || res.request?.res?.responseUrl || targetUrl;
           const hostMatch = finalUrl.match(/^https?:\/\/[^\/]+/);
           resolve({
             html,
@@ -453,7 +460,7 @@ function raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, max
       }).catch((err) => {
         if (resolved) return;
         const status = err?.response?.status;
-        if (!status && attempt < maxAttemptsPerMirror) {
+        if (!signal?.aborted && !status && attempt < maxAttemptsPerMirror) {
           setTimeout(() => attemptMirror(curBase, attempt + 1), 100);
           return;
         }
@@ -525,9 +532,10 @@ var getMeta = async function({
     }
     const $ = cheerio.load(html);
     const playerTitleMatch = html.match(
-      /html5player\.setVideoTitle\s*\(\s*['"]([^'"]+)['"]\s*\)/i
+      /html5player\.setVideoTitle\s*\(\s*(['"])((?:\\.|(?!\1).)*)\1\s*\)/i
     );
-    const title = (playerTitleMatch ? playerTitleMatch[1] : null) || $("h2.page-title, .page-title, title").first().text().replace(/- XVIDEOS\.COM/i, "").trim() || "Video";
+    const decodedPlayerTitle = playerTitleMatch ? playerTitleMatch[2].replace(/\\(['"\\])/g, "$1") : null;
+    const title = decodedPlayerTitle || $("h2.page-title, .page-title, title").first().text().replace(/- XVIDEOS\.COM/i, "").trim() || "Video";
     const playerThumbMatch = html.match(
       /html5player\.setThumbUrl\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
@@ -537,7 +545,8 @@ var getMeta = async function({
     const ogImage = $('meta[property="og:image"]').attr("content") || "";
     const thumb169 = playerThumb169Match ? playerThumb169Match[1] : "";
     const thumbStd = playerThumbMatch ? playerThumbMatch[1] : "";
-    const image = (thumb169 && !thumb169.endsWith(".avif") ? thumb169 : "") || (ogImage && !ogImage.endsWith(".avif") ? ogImage : "") || thumbStd || thumb169 || ogImage || "";
+    const rawImage = (thumb169 && !/\.avif(?:$|[?#])/i.test(thumb169) ? thumb169 : "") || (ogImage && !/\.avif(?:$|[?#])/i.test(ogImage) ? ogImage : "") || thumbStd || thumb169 || ogImage || "";
+    const image = rawImage.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
     const tags = [];
     $('.video-tags-list a[href^="/tags/"]').each((_, el) => {
       const tagText = $(el).text().trim();
@@ -556,7 +565,8 @@ var getMeta = async function({
     });
     const duration = $(".duration, .video-duration").first().text().trim();
     const durationSec = parseDurationSeconds(duration);
-    const quality = html.includes("setVideoUrlHigh") || html.includes("1080p") ? "1080p" : "720p";
+    const hdMarkText = $(".video-hd-mark").first().text().trim().toLowerCase();
+    const quality = hdMarkText ? hdMarkText.toUpperCase() : html.includes("setVideoUrlHigh") ? "HD" : "SD";
     const ratingMatch = $(".rating-good-perc").first().text().trim().match(/(\d+)/);
     const ratingVal = ratingMatch ? (parseInt(ratingMatch[1], 10) / 10).toFixed(1) : "8.2";
     const ratingStr = `${ratingVal}/10`;
@@ -581,7 +591,8 @@ var getMeta = async function({
             baseUrl: workingBase,
             site: "xvideos",
             baseTitle: parsed.base,
-            commonHeaders
+            commonHeaders,
+            signal
           }),
           new Promise((resolve) => setTimeout(() => resolve([]), 1500))
         ]);

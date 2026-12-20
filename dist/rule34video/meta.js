@@ -256,9 +256,12 @@ async function fetchSeriesParts(opts) {
             rawTitle = cloned.text().trim();
           }
           var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || "";
-          if (!rawHref || !rawTitle) return;
+          if (!rawHref || !rawTitle || !/\/video(?:\.|\/)/i.test(rawHref)) return;
           var img = $el.find("img").first();
-          var image = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          var rawImg = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          rawImg = String(rawImg).split(",")[0].trim().split(/\s+/)[0];
+          if (rawImg.indexOf("data:") === 0 || rawImg.indexOf("lightbox-blank.gif") !== -1) rawImg = "";
+          var image = rawImg.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
           var durText = $el.find(".duration, .video-duration").first().text().trim();
           var durSec3 = 0;
           var mm = durText.match(/(\d+)\s*min/i);
