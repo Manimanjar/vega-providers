@@ -60,7 +60,7 @@ function decodeHtmlEntities(input) {
     ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019", sbquo: "\u201a",
     ldquo: "\u201c", rdquo: "\u201d", bdquo: "\u201e", hellip: "\u2026",
     bull: "\u2022", prime: "\u2032", Prime: "\u2033", euro: "\u20ac", trade: "\u2122",
-    hearts: "\u2665",
+    hearts: "\u2665", larr: "\u2190", uarr: "\u2191", rarr: "\u2192", darr: "\u2193", harr: "\u2194", ordf: "\u00aa", ordm: "\u00ba", sect: "\u00a7", para: "\u00b6", sup1: "\u00b9", sup2: "\u00b2", sup3: "\u00b3", spades: "\u2660", clubs: "\u2663", diams: "\u2666", starf: "\u2605",
   };
   return String(input || "").replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z0-9]+);/g, function (full, ent) {
     if (ent[0] === "#") {
