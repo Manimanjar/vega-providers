@@ -66,7 +66,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
@@ -114,7 +114,7 @@ function parsePartTitle(title) {
 function isExplicitSeriesTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
 }
 function naturalCompare(a, b) {
   var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
@@ -257,9 +257,12 @@ async function fetchSeriesParts(opts) {
             rawTitle = cloned.text().trim();
           }
           var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || "";
-          if (!rawHref || !rawTitle) return;
+          if (!rawHref || !rawTitle || !/\/video(?:\.|\/)/i.test(rawHref)) return;
           var img = $el.find("img").first();
-          var image = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          var rawImg = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
+          rawImg = String(rawImg).split(",")[0].trim().split(/\s+/)[0];
+          if (rawImg.indexOf("data:") === 0 || rawImg.indexOf("lightbox-blank.gif") !== -1) rawImg = "";
+          var image = rawImg.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
           var durText = $el.find(".duration, .video-duration").first().text().trim();
           var durSec3 = 0;
           var mm = durText.match(/(\d+)\s*min/i);

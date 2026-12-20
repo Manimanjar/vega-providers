@@ -444,6 +444,9 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
+  if (rawPosts.length === 0) {
+    return [];
+  }
   var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
   var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
@@ -548,7 +551,11 @@ async function getPooledSearchPage(opts) {
   var page = Math.max(1, opts.page || 1);
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
+  var shouldStop = opts.shouldStop;
+  var shouldRetireTerm = opts.shouldRetireTerm;
   var terms = opts.terms;
+  var maxFetchesPerCall = typeof opts.maxFetchesPerCall === "number" && opts.maxFetchesPerCall > 0 ? Math.floor(opts.maxFetchesPerCall) : 0;
+  var fetchGapMs = typeof opts.fetchGapMs === "number" && opts.fetchGapMs > 0 ? Math.floor(opts.fetchGapMs) : 0;
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
@@ -560,72 +567,122 @@ async function getPooledSearchPage(opts) {
     var fetchedPages = 0;
     var curTermIdx = 0;
     var curTermPage = 1;
+    var termPages = null;
+    var termEmpty = null;
+    var termDup = null;
+    var termDone = null;
     var nextStart = 0;
-    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts)) {
+    var useTerms = Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function";
+    if (loaded && loaded.meta && loaded.meta.ts && now - loaded.meta.ts < SEARCH_POOL_TTL_MS && Array.isArray(loaded.posts) && (!useTerms || loaded.meta.rr === 1)) {
       cached = loaded.meta;
       pool = loaded.posts;
       fetchedPages = loaded.meta.fetchedPages || 0;
       curTermIdx = typeof loaded.meta.curTermIdx === "number" ? loaded.meta.curTermIdx : 0;
       curTermPage = typeof loaded.meta.curTermPage === "number" ? loaded.meta.curTermPage : 1;
+      termPages = Array.isArray(loaded.meta.termPages) ? loaded.meta.termPages.slice() : null;
+      termEmpty = Array.isArray(loaded.meta.termEmpty) ? loaded.meta.termEmpty.slice() : null;
+      termDup = Array.isArray(loaded.meta.termDup) ? loaded.meta.termDup.slice() : null;
+      termDone = Array.isArray(loaded.meta.termDone) ? loaded.meta.termDone.slice() : null;
       nextStart = loaded.meta.nextStart || 0;
     }
     if (extraPosts.length > 0) {
       pool = dedupePosts(extraPosts.concat(pool));
     }
-    var wantEnd = Math.max(page * PAGE, nextStart + PAGE);
-    if (Array.isArray(terms) && terms.length > 0 && typeof fetchTermPage === "function") {
-      var emptyStreak = 0;
-      var dupStreak = 0;
-      while (pool.length < wantEnd && curTermIdx < terms.length) {
-        var currentTerm = terms[curTermIdx];
+    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
+    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
+    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
+    var reqStart = isFirstServe ? maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE : pageStarts[page];
+    var wantEnd = isFirstServe ? maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE) : pageEnds[page] !== void 0 && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE;
+    var fetchesThisCall = 0;
+    if (useTerms) {
+      var nTerms = terms.length;
+      if (!termPages || termPages.length !== nTerms) {
+        termPages = [];
+        termEmpty = [];
+        termDup = [];
+        termDone = [];
+        for (var ti = 0; ti < nTerms; ti++) {
+          termPages.push(1);
+          termEmpty.push(0);
+          termDup.push(0);
+          termDone.push(false);
+        }
+        curTermIdx = 0;
+      }
+      var emptyTermStreak = 0;
+      while (pool.length < wantEnd) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
+        if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
+        var activeIdx = -1;
+        for (var step = 0; step < nTerms; step++) {
+          var cand = (curTermIdx + step) % nTerms;
+          if (!termDone[cand]) {
+            activeIdx = cand;
+            break;
+          }
+        }
+        if (activeIdx === -1) break;
+        if (fetchGapMs > 0 && fetchesThisCall > 0) {
+          try {
+            await new Promise(function(r) {
+              setTimeout(r, fetchGapMs);
+            });
+          } catch (e) {
+          }
+          if (typeof shouldStop === "function" && shouldStop()) break;
+        }
+        var currentTerm = terms[activeIdx];
+        var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        fetchesThisCall++;
         try {
-          pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
+          pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        var retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
+        if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop()) && !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)) {
+          fetchesThisCall++;
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
             });
-            pagePosts = await fetchTermPage(currentTerm, curTermPage) || [];
+            pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
           } catch (e) {
             pagePosts = [];
           }
+          retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
         }
+        if (typeof shouldStop === "function" && shouldStop()) break;
+        termPages[activeIdx] = reqPage + 1;
+        curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
-          emptyStreak++;
-          if (emptyStreak >= 2) {
-            emptyStreak = 0;
-            curTermIdx++;
-            curTermPage = 1;
-            dupStreak = 0;
-            continue;
-          } else {
-            curTermPage++;
-            continue;
+          termEmpty[activeIdx]++;
+          if (retireNow || reqPage === 1 || termEmpty[activeIdx] >= 2) {
+            termDone[activeIdx] = true;
+            emptyTermStreak++;
+            if (pool.length === 0 && emptyTermStreak >= 4) break;
           }
+          continue;
         }
-        emptyStreak = 0;
+        termEmpty[activeIdx] = 0;
+        emptyTermStreak = 0;
         var before = pool.length;
         pool = dedupePosts(pool.concat(pagePosts));
-        curTermPage++;
         if (pool.length === before) {
-          dupStreak++;
-          if (dupStreak >= 8) {
-            dupStreak = 0;
-            curTermIdx++;
-            curTermPage = 1;
+          termDup[activeIdx]++;
+          if (termDup[activeIdx] >= 8) {
+            termDone[activeIdx] = true;
           }
         } else {
-          dupStreak = 0;
+          termDup[activeIdx] = 0;
         }
       }
     } else if (typeof fetchSitePage === "function") {
       var emptyStreak = 0;
       var dupStreak = 0;
       while (pool.length < wantEnd) {
+        if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
         try {
@@ -633,7 +690,7 @@ async function getPooledSearchPage(opts) {
         } catch (e) {
           pagePosts = [];
         }
-        if (pagePosts.length === 0) {
+        if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
             await new Promise(function(r) {
               setTimeout(r, 400);
@@ -644,6 +701,7 @@ async function getPooledSearchPage(opts) {
           }
         }
         fetchedPages = sp;
+        if (typeof shouldStop === "function" && shouldStop()) break;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 3) break;
@@ -660,13 +718,10 @@ async function getPooledSearchPage(opts) {
         }
       }
     }
-    var pageStarts = cached && cached.pageStarts ? cached.pageStarts : {};
-    var pageEnds = cached && cached.pageEnds ? cached.pageEnds : {};
-    var isFirstServe = pageStarts[page] === void 0 || pageStarts[page] === null;
     var start;
     var end;
     if (isFirstServe) {
-      start = nextStart > 0 ? nextStart : (page - 1) * PAGE;
+      start = reqStart;
       end = start + PAGE;
       pageStarts[page] = start;
     } else {
@@ -679,11 +734,18 @@ async function getPooledSearchPage(opts) {
       if (start + slice.length > nextStart) {
         nextStart = start + slice.length;
       }
+    } else if (isFirstServe && slice.length === 0) {
+      delete pageStarts[page];
     }
     await writeChunkedPool(kvStore, key, pool, {
+      rr: useTerms ? 1 : 0,
       fetchedPages,
       curTermIdx,
       curTermPage,
+      termPages,
+      termEmpty,
+      termDup,
+      termDone,
       nextStart,
       pageStarts,
       pageEnds,
@@ -1070,7 +1132,7 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
