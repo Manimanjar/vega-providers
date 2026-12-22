@@ -578,6 +578,7 @@ async function getPooledCategoryPage(opts) {
   var filter = opts.filter;
   var page = Math.max(1, opts.page || 1);
   var fetchTermPage = opts.fetchTermPage;
+  var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var PAGE = CAT_POOL_PAGE_SIZE;
   var globalStart = (page - 1) * PAGE;
   var now = Date.now();
@@ -627,7 +628,7 @@ async function getPooledCategoryPage(opts) {
         break;
       }
     }
-    return keepLongEnough(result);
+    return minDuration > 0 ? keepLongEnough(result) : result;
   } catch (e) {
     var fallback = await fetchTermPage(Math.max(1, page)) || [];
     return fallback.slice(0, PAGE);

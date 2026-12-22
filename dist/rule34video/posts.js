@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.9
+// @vega-version 2.4.10
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -487,6 +487,7 @@ async function getPooledCategoryPage(opts) {
   var filter = opts.filter;
   var page = Math.max(1, opts.page || 1);
   var fetchTermPage = opts.fetchTermPage;
+  var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var PAGE = CAT_POOL_PAGE_SIZE;
   var globalStart = (page - 1) * PAGE;
   var now = Date.now();
@@ -536,7 +537,7 @@ async function getPooledCategoryPage(opts) {
         break;
       }
     }
-    return keepLongEnough(result);
+    return minDuration > 0 ? keepLongEnough(result) : result;
   } catch (e) {
     var fallback = await fetchTermPage(Math.max(1, page)) || [];
     return fallback.slice(0, PAGE);
@@ -1555,6 +1556,7 @@ async function parseVideoGrid(options) {
           }
           if (signal && signal.aborted) return [];
           if (errTry && (errTry.name === "AbortError" || errTry.code === "ERR_CANCELED")) return [];
+          if (status === 403 || status === 503 || status === 429) break;
           if (attempt === 0) {
             await new Promise(function(r) {
               setTimeout(r, 350);
@@ -1593,9 +1595,9 @@ async function parseVideoGrid(options) {
       var img = $el.find("img.thumb, img").first();
       var candidates = [
         img.attr("data-rd-src"),
-        img.attr("data-rd-jpg"),
         img.attr("data-original"),
-        img.attr("src")
+        img.attr("src"),
+        img.attr("data-rd-jpg")
       ];
       var image = "";
       for (var ci = 0; ci < candidates.length; ci++) {
@@ -1828,11 +1830,12 @@ var getPostsImpl = async function(params) {
       kvStore,
       filter: "rule34video_v2_family",
       page,
+      minDuration: 0,
       fetchTermPage: fetchFamPage
     });
   }
   if (category && category.mode === "random_feed") {
-    var targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/" + page + "/";
+    var targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/latest-updates/" + page + "/";
     var homePosts = await parseVideoGrid({
       url: targetUrl,
       baseUrl,
@@ -1896,6 +1899,7 @@ var getPostsImpl = async function(params) {
       kvStore,
       filter: "rule34video_v2_" + filter,
       page,
+      minDuration: 0,
       fetchTermPage
     });
   }
@@ -2182,7 +2186,7 @@ async function groupRule34Posts(posts, kvStore) {
 var getPosts = async function(params) {
   if (!params) return [];
   var posts = await getPostsImpl(params);
-  return groupRule34Posts(keepLongEnough(posts || []), params.providerContext && params.providerContext.kvStore);
+  return groupRule34Posts(posts || [], params.providerContext && params.providerContext.kvStore);
 };
 var getSearchPostsImpl = async function(params) {
   if (!params) return [];
@@ -2262,5 +2266,5 @@ var getSearchPostsImpl = async function(params) {
 var getSearchPosts = async function(params) {
   if (!params) return [];
   var posts = await getSearchPostsImpl(params);
-  return groupRule34Posts(keepLongEnough(posts || []), params.providerContext && params.providerContext.kvStore);
+  return groupRule34Posts(posts || [], params.providerContext && params.providerContext.kvStore);
 };

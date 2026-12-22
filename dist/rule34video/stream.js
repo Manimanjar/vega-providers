@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.9
+// @vega-version 2.4.10
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -266,10 +266,11 @@ var getStream = async function(params) {
       streamHeaders.Cookie = pageCookies;
     }
     for (const v of rawVariants) {
+      const isHls = /\.m3u8(\?|$)/i.test(v.url);
       streams.push({
         server: v.label,
         link: v.url,
-        type: "mp4",
+        type: isHls ? "m3u8" : "mp4",
         quality: v.quality,
         headers: streamHeaders
       });

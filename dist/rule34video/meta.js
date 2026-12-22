@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.9
+// @vega-version 2.4.10
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -500,6 +500,9 @@ function decodeHtmlEntities(input) {
   }
   return s;
 }
+function cleanSiteTitle(t) {
+  return decodeHtmlEntities(t).replace(/\s*-\s*Rule34video(\.com)?\s*$/i, "").trim();
+}
 function normalizeUrl(raw, baseUrl) {
   const s = decodeHtmlEntities(raw).trim().replace(/\\\//g, "/");
   if (!s || s === "#" || /^javascript:/i.test(s) || /^data:/i.test(s)) return "";
@@ -697,12 +700,12 @@ var getMeta = async function(params) {
           type: "movie"
         });
       });
-      const tagTitle = decodeHtmlEntities($("h1").first().text()).trim() || decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() || "Tag Playlist";
+      const tagTitle = decodeHtmlEntities($("h1").first().text()).trim() || cleanSiteTitle($("title").text()) || "Tag Playlist";
       const rawFirst = $(".item.thumb img").first();
       const firstCandidates = [
         rawFirst.attr("data-rd-src"),
-        rawFirst.attr("data-rd-jpg"),
-        rawFirst.attr("src")
+        rawFirst.attr("src"),
+        rawFirst.attr("data-rd-jpg")
       ];
       let firstImage = "";
       for (const c of firstCandidates) {
@@ -732,7 +735,7 @@ var getMeta = async function(params) {
         ]
       };
     }
-    const title = decodeHtmlEntities($("h1").first().text()).trim() || decodeHtmlEntities($("meta[property='og:title']").attr("content")).trim() || decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() || "Video";
+    const title = decodeHtmlEntities($("h1").first().text()).trim() || decodeHtmlEntities($("meta[property='og:title']").attr("content")).trim() || cleanSiteTitle($("title").text()) || "Video";
     const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
     let image = upgradeImage(thumbMatch && thumbMatch[1] || "", baseUrl);
     if (!image) {
