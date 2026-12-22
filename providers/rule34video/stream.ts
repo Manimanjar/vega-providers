@@ -287,10 +287,14 @@ export const getStream = async function (params: {
     }
 
     for (const v of rawVariants) {
+      // KVS serves HLS playlists from the same flashvars for some videos
+      // (video_url ending in .m3u8) - label them correctly so the player
+      // picks its HLS path instead of treating them as progressive MP4.
+      const isHls = /\.m3u8(\?|$)/i.test(v.url);
       streams.push({
         server: v.label,
         link: v.url,
-        type: "mp4",
+        type: isHls ? "m3u8" : "mp4",
         quality: v.quality,
         headers: streamHeaders,
       });

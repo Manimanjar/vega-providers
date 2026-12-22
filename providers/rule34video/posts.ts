@@ -3,7 +3,6 @@ import config from "../categories.config.json";
 import {
   is3DOn,
   dedupeAcrossPages,
-  keepLongEnough,
   getPooledCategoryPage,
   getPooledSearchPage,
 } from "../threeD";
@@ -307,6 +306,9 @@ async function parseVideoGrid(options) {
           }
           if (signal && signal.aborted) return [];
           if (errTry && (errTry.name === "AbortError" || errTry.code === "ERR_CANCELED")) return [];
+          // A DDoS-Guard block (403/503) or hard rate limit will not
+          // clear within 350 ms - retrying just doubles the requests.
+          if (status === 403 || status === 503 || status === 429) break;
           if (attempt === 0) {
             await new Promise(function (r) {
               setTimeout(r, 350);
@@ -355,9 +357,9 @@ async function parseVideoGrid(options) {
       var img = $el.find("img.thumb, img").first();
       var candidates = [
         img.attr("data-rd-src"),
-        img.attr("data-rd-jpg"),
         img.attr("data-original"),
         img.attr("src"),
+        img.attr("data-rd-jpg"),
       ];
       var image = "";
       for (var ci = 0; ci < candidates.length; ci++) {
@@ -635,12 +637,15 @@ const getPostsImpl = async function (params) {
       kvStore: kvStore,
       filter: "rule34video_v2_family",
       page: page,
+      minDuration: 0,
       fetchTermPage: fetchFamPage,
     });
   }
 
   if (category && category.mode === "random_feed") {
-    var targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/" + page + "/";
+    // The site paginates the homepage as /latest-updates/<n>/ (its own
+    // pagination links) - plain /<n>/ can 404, which left page 2+ empty.
+    var targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/latest-updates/" + page + "/";
     var homePosts = await parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
@@ -709,6 +714,7 @@ const getPostsImpl = async function (params) {
       kvStore: kvStore,
       filter: "rule34video_v2_" + filter,
       page: page,
+      minDuration: 0,
       fetchTermPage: fetchTermPage,
     });
   }
@@ -986,7 +992,10 @@ async function groupRule34Posts(posts, kvStore) {
 export const getPosts = async function (params) {
   if (!params) return [];
   var posts = await getPostsImpl(params);
-  return groupRule34Posts(keepLongEnough(posts || []), params.providerContext && params.providerContext.kvStore);
+  // The 2-minute minimum is a 3D-mode rule (see the only3D setting).
+  // Normal mode shows every video the site lists: applying it here hid
+  // ~65% of the feed (23 cards -> 8 posts on the live homepage).
+  return groupRule34Posts(posts || [], params.providerContext && params.providerContext.kvStore);
 };
 
 const getSearchPostsImpl = async function (params) {
@@ -1077,5 +1086,6 @@ const getSearchPostsImpl = async function (params) {
 export const getSearchPosts = async function (params) {
   if (!params) return [];
   var posts = await getSearchPostsImpl(params);
-  return groupRule34Posts(keepLongEnough(posts || []), params.providerContext && params.providerContext.kvStore);
+  // Same as getPosts: the 2-minute minimum is 3D-only.
+  return groupRule34Posts(posts || [], params.providerContext && params.providerContext.kvStore);
 };

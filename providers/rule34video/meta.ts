@@ -63,6 +63,12 @@ function decodeHtmlEntities(input: any): string {
   return s;
 }
 
+// "... - Rule34video.com" left a dangling ".com" behind the old
+// /- Rule34Video/i strip (the site title has the TLD attached).
+function cleanSiteTitle(t: string): string {
+  return decodeHtmlEntities(t).replace(/\s*-\s*Rule34video(\.com)?\s*$/i, "").trim();
+}
+
 function normalizeUrl(raw: string, baseUrl: string): string {
   const s = decodeHtmlEntities(raw).trim().replace(/\\\//g, "/");
   if (!s || s === "#" || /^javascript:/i.test(s) || /^data:/i.test(s)) return "";
@@ -291,14 +297,14 @@ export const getMeta = async function (params: {
 
       const tagTitle =
         decodeHtmlEntities($("h1").first().text()).trim() ||
-        decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() ||
+        cleanSiteTitle($("title").text()) ||
         "Tag Playlist";
 
       const rawFirst = $(".item.thumb img").first();
       const firstCandidates = [
         rawFirst.attr("data-rd-src"),
-        rawFirst.attr("data-rd-jpg"),
         rawFirst.attr("src"),
+        rawFirst.attr("data-rd-jpg"),
       ];
       let firstImage = "";
       for (const c of firstCandidates) {
@@ -333,7 +339,7 @@ export const getMeta = async function (params: {
     const title =
       decodeHtmlEntities($("h1").first().text()).trim() ||
       decodeHtmlEntities($("meta[property='og:title']").attr("content")).trim() ||
-      decodeHtmlEntities($("title").text().replace(/- Rule34Video/i, "")).trim() ||
+      cleanSiteTitle($("title").text()) ||
       "Video";
 
     const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
