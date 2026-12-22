@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.11
+// @vega-version 2.4.12
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -784,6 +784,22 @@ var getMeta = async function(params) {
         ]
       };
     }
+    const noPlayerMsg = $(".no-player .message").first().text().replace(/\s+/g, " ").trim();
+    if (noPlayerMsg && !/video_(?:alt_)?url\d*\s*:/i.test(html)) {
+      return {
+        title: "Unavailable",
+        synopsis: noPlayerMsg,
+        image: "",
+        poster: "",
+        imdbId: "",
+        type: "movie",
+        tags: [],
+        cast: [],
+        rating: "0/10",
+        webUrl: url,
+        linkList: []
+      };
+    }
     const title = (decodeHtmlEntities($("h1").first().text()) || decodeHtmlEntities($("meta[property='og:title']").attr("content")) || cleanSiteTitle($("title").text()) || "Video").replace(/\s+/g, " ").trim();
     const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
     let image = upgradeImage(thumbMatch && thumbMatch[1] || "", baseUrl);
@@ -797,11 +813,21 @@ var getMeta = async function(params) {
     }
     const quality = detectQualityFromPlayer(html, $);
     const tags = [];
-    $('.vp-tags a[href*="/tags/"]').each((_, el) => {
-      const tagText = decodeHtmlEntities($(el).text()).trim();
-      if (tagText && tagText !== "Tags" && !tags.includes(tagText)) {
-        tags.push(tagText);
+    const seenTagLower = /* @__PURE__ */ new Set();
+    const addTag = (raw) => {
+      const t = decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
+      const k = t.toLowerCase();
+      if (t && t !== "Tags" && !seenTagLower.has(k)) {
+        seenTagLower.add(k);
+        tags.push(t);
       }
+    };
+    const fvCatsM = html.match(/\bvideo_categories\s*:\s*['"]([^'"]+)['"]/i);
+    if (fvCatsM && fvCatsM[1]) {
+      for (const c of fvCatsM[1].split(",")) addTag(c);
+    }
+    $('.vp-tags a[href*="/tags/"]').each((_, el) => {
+      addTag($(el).text());
     });
     let duration = "";
     const durMatch = html.match(
