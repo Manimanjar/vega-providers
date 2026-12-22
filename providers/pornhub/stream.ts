@@ -4,6 +4,24 @@ const DEFAULT_BASE_URL = "https://www.pornhub.org";
 const BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
 const DDOS_KEYS_CACHE_KEY = "pornhub_ddosKeysV1";
 const HTTP_ORIGIN_RE = /^https?:\/\//i;
+// Many ISPs throttle PornHub's phncdn.com edge hard (measured well under
+// 0.5 MB/s per connection, which cannot sustain 1080p). The Vega edge relay
+// has far better peering to phncdn and rewrites HLS child playlists and
+// segments (keeping the Referer) so the whole chain plays through it.
+const RELAY_BASE = "https://vega-tv.vercel.app";
+const RELAY_ORIGIN = "https://www.pornhub.org";
+function relayUrl(url: string): string {
+  if (!url || !HTTP_ORIGIN_RE.test(url)) return "";
+  return (
+    RELAY_BASE +
+    "/api/proxy?referer=" +
+    encodeURIComponent(RELAY_ORIGIN + "/") +
+    "&origin=" +
+    encodeURIComponent(RELAY_ORIGIN) +
+    "&url=" +
+    encodeURIComponent(url)
+  );
+}
 let memoryCache = { data: null as any, expiresAt: 0 };
 let ddosKeysMemory: Record<string, string> | null = null;
 
@@ -404,6 +422,13 @@ export const getStream = async function (params: {
     mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
     hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
   } else {
+    // Relay-first: the player auto-picks streams[0]. Direct phncdn is
+    // ISP-throttled, so the relayed HLS chain comes first and the direct
+    // links stay as instant failover servers.
+    hlsDefs.forEach((v) => {
+      const relayed = relayUrl(v.url);
+      if (relayed) pushStream(`HLS ${v.quality}p (Relay Fast)`, relayed, "m3u8", v.quality);
+    });
     hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
     mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
   }

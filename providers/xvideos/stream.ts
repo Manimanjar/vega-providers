@@ -153,7 +153,7 @@ export const getStream = async function ({
   const ua =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
-  const streamHeaders = {
+  const streamHeaders: Record<string, string> = {
     "User-Agent": ua,
   };
 
@@ -176,6 +176,8 @@ export const getStream = async function ({
       Referer: `${workingBase}/`,
       "User-Agent": ua,
     };
+    // Media CDN requests should carry the site Referer like a real player.
+    streamHeaders.Referer = `${workingBase}/`;
 
     const streams: Stream[] = [];
 
@@ -309,21 +311,26 @@ export const getStream = async function ({
       }
       streams.push(...hlsVariants);
     } else {
+      // Fastest-first: the player auto-picks streams[0] and only fails over on
+      // error. The direct MP4 is one progressive file (range seek) with the
+      // highest quality XVideos serves, so it starts instantly instead of
+      // walking master -> variant -> segment. HLS stays right behind it as the
+      // ABR fallback.
+      if (highMatch && highMatch[1]) {
+        streams.push({
+          server: "Direct MP4 (High Speed)",
+          link: highMatch[1],
+          type: "mp4",
+          quality: "1080",
+          headers: streamHeaders,
+        });
+      }
       if (masterHlsUrl) {
         streams.push({
           server: "Auto Adaptive (Master HLS - High Speed)",
           link: masterHlsUrl,
           type: "m3u8",
           quality: "auto",
-          headers: streamHeaders,
-        });
-      }
-      if (highMatch && highMatch[1]) {
-        streams.push({
-          server: "Direct MP4 (High Speed 60Mbps)",
-          link: highMatch[1],
-          type: "mp4",
-          quality: "1080",
           headers: streamHeaders,
         });
       }
