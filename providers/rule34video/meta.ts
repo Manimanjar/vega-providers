@@ -2,8 +2,29 @@ import { Info, ProviderContext } from "../types";
 import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
 
 const DEFAULT_BASE_URL = "https://rule34video.com";
+const RELAY_BASE = "https://vega-tv.vercel.app";
 const HTTP_ORIGIN_RE = /^https?:\/\//i;
+const CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 let memoryCache = { data: null as any, expiresAt: 0 };
+
+function isDdosChallengeHtml(html: string): boolean {
+  if (!html) return false;
+  if (/item\s+thumb|data-video-card-id|flashvars|vp-tags/i.test(html)) return false;
+  return /ddos-guard|access denied\.|checking your browser/i.test(html.slice(0, 1200));
+}
+
+function buildProxyUrl(targetUrl: string, baseUrl: string): string {
+  return (
+    RELAY_BASE +
+    "/api/proxy?referer=" +
+    encodeURIComponent(baseUrl + "/") +
+    "&origin=" +
+    encodeURIComponent(baseUrl) +
+    "&url=" +
+    encodeURIComponent(targetUrl)
+  );
+}
 
 const NAMED_ENTITIES: Record<string, string> = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
@@ -119,7 +140,12 @@ async function getBase(kvStore: any): Promise<string> {
     } catch (e) {}
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
+      if (
+        learned &&
+        typeof learned === "string" &&
+        /^https:\/\//i.test(learned.trim()) &&
+        learned.indexOf("vega-tv.vercel.app") === -1
+      ) {
         return learned.trim().replace(/\/+$/, "");
       }
     } catch (e) {}
@@ -130,12 +156,21 @@ async function getBase(kvStore: any): Promise<string> {
 
 function updateLearnedDomain(res: any, baseUrl: string, kvStore: any): void {
   try {
+    const body = res && typeof res.data === "string" ? res.data : "";
+    if (!body || !/item\s+thumb|data-video-card-id|flashvars|rule34video/i.test(body)) return;
     const finalUrl =
       (res && res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
       (res && res.config && res.config.url);
-    if (finalUrl && typeof finalUrl === "string" && HTTP_ORIGIN_RE.test(finalUrl)) {
+    if (finalUrl && typeof finalUrl === "string" && /^https:\/\//i.test(finalUrl)) {
       const origin = new URL(finalUrl).origin;
-      if (origin && HTTP_ORIGIN_RE.test(origin) && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
+      if (
+        origin &&
+        /^https:\/\//i.test(origin) &&
+        origin !== baseUrl &&
+        origin.indexOf("vega-tv.vercel.app") === -1 &&
+        kvStore &&
+        typeof kvStore.set === "function"
+      ) {
         Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(() => {});
       }
     }
@@ -245,22 +280,59 @@ export const getMeta = async function (params: {
   }
 
   try {
-    const res = await axios.get(url, {
-      headers: {
-        ...(commonHeaders || {}),
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Referer: baseUrl + "/",
-      },
-      signal,
-      timeout: 12000,
-      maxRedirects: 5,
-    });
+    const reqHeaders = {
+      ...(commonHeaders || {}),
+      "User-Agent": CHROME_UA,
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+      "Accept-Language": "en-US,en;q=0.9",
+      "Upgrade-Insecure-Requests": "1",
+      Referer: baseUrl + "/",
+    };
+    let res: any = null;
+    let html = "";
+    let needProxy = false;
+    let directErr: any = null;
+    try {
+      res = await axios.get(url, {
+        headers: reqHeaders,
+        signal,
+        timeout: 12000,
+        maxRedirects: 5,
+      });
+      html = res && typeof res.data === "string" ? res.data : "";
+      if (isDdosChallengeHtml(html)) needProxy = true;
+    } catch (eDirect: any) {
+      directErr = eDirect;
+      const st = eDirect && eDirect.response && eDirect.response.status;
+      if (st === 404 || st === 410 || (signal && signal.aborted)) throw eDirect;
+      if (eDirect && (eDirect.name === "AbortError" || eDirect.code === "ERR_CANCELED")) throw eDirect;
+      if (st === 403 || st === 503) needProxy = true;
+      else throw eDirect;
+    }
 
+    if (needProxy && !(signal && signal.aborted)) {
+      try {
+        const pRes = await axios.get(buildProxyUrl(url, baseUrl), {
+          signal,
+          timeout: 12000,
+          maxRedirects: 3,
+        });
+        const pHtml = pRes && typeof pRes.data === "string" ? pRes.data : "";
+        if (pHtml && !isDdosChallengeHtml(pHtml)) {
+          res = pRes;
+          html = pHtml;
+          directErr = null;
+        }
+      } catch (eProxy) {
+        if (directErr) throw directErr;
+      }
+    }
+
+    if (directErr) throw directErr;
     updateLearnedDomain(res, baseUrl, kvStore);
 
-    const html = res && typeof res.data === "string" ? res.data : "";
-    if (!html) {
+    if (!html || isDdosChallengeHtml(html)) {
       return { title: "Rule34Video", type: "movie", linkList: [] };
     }
     const $ = cheerio.load(html);
@@ -295,14 +367,18 @@ export const getMeta = async function (params: {
         });
       });
 
-      const tagTitle =
-        decodeHtmlEntities($("h1").first().text()).trim() ||
+      const tagTitle = (
+        decodeHtmlEntities($("h1").first().text()) ||
         cleanSiteTitle($("title").text()) ||
-        "Tag Playlist";
+        "Tag Playlist"
+      )
+        .replace(/\s+/g, " ")
+        .trim();
 
       const rawFirst = $(".item.thumb img").first();
       const firstCandidates = [
         rawFirst.attr("data-rd-src"),
+        rawFirst.attr("data-original"),
         rawFirst.attr("src"),
         rawFirst.attr("data-rd-jpg"),
       ];
@@ -336,11 +412,14 @@ export const getMeta = async function (params: {
       };
     }
 
-    const title =
-      decodeHtmlEntities($("h1").first().text()).trim() ||
-      decodeHtmlEntities($("meta[property='og:title']").attr("content")).trim() ||
+    const title = (
+      decodeHtmlEntities($("h1").first().text()) ||
+      decodeHtmlEntities($("meta[property='og:title']").attr("content")) ||
       cleanSiteTitle($("title").text()) ||
-      "Video";
+      "Video"
+    )
+      .replace(/\s+/g, " ")
+      .trim();
 
     const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
     let image = upgradeImage((thumbMatch && thumbMatch[1]) || "", baseUrl);
@@ -463,6 +542,9 @@ export const getMeta = async function (params: {
       ],
     };
   } catch (err: any) {
+    if ((signal && signal.aborted) || (err && (err.name === "AbortError" || err.code === "ERR_CANCELED"))) {
+      return { title: "Rule34Video", type: "movie", linkList: [] };
+    }
     const status = err && err.response && err.response.status;
     console.error("Rule34Video meta error:", err?.message || err);
     if (status === 404 || status === 410) {

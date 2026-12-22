@@ -13,9 +13,30 @@ import { groupSeriesPosts, naturalCompare } from "../series";
 var URLS_ENDPOINT =
   "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://rule34video.com";
+var RELAY_BASE = "https://vega-tv.vercel.app";
+var CHROME_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 var memoryCache = { data: null, expiresAt: 0 };
 var BASE_CACHE_KEY = "rule34video_baseUrlCacheV1";
 var HTTP_ORIGIN_RE = /^https?:\/\//i;
+
+function isDdosChallengeHtml(html) {
+  if (!html || typeof html !== "string") return false;
+  if (/item\s+thumb|data-video-card-id|flashvars/i.test(html)) return false;
+  return /ddos-guard|access denied\.|checking your browser/i.test(html.slice(0, 1200));
+}
+
+function buildProxyUrl(targetUrl, baseUrl) {
+  return (
+    RELAY_BASE +
+    "/api/proxy?referer=" +
+    encodeURIComponent(baseUrl + "/") +
+    "&origin=" +
+    encodeURIComponent(baseUrl) +
+    "&url=" +
+    encodeURIComponent(targetUrl)
+  );
+}
 
 var NAMED_ENTITIES = {
   amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
@@ -92,7 +113,9 @@ function isPlaceholderImage(url) {
   return false;
 }
 
-export function upgradeRule34ImageUrl(url: string, baseUrl?: string): string {
+// Grid cards keep their native 336x189/320x180 thumbnails (~7-13 KB each).
+// Upgrading them to /preview.jpg blew up every card to 230 KB - 1.5 MB (~60x heavier).
+export function normalizeRule34ThumbUrl(url: string, baseUrl?: string): string {
   if (!url || typeof url !== "string") return "";
   var clean = decodeHtmlEntities(url).trim().replace(/\\\//g, "/");
   if (isPlaceholderImage(clean)) return "";
@@ -101,10 +124,11 @@ export function upgradeRule34ImageUrl(url: string, baseUrl?: string): string {
   } else if (clean.charAt(0) === "/" && baseUrl) {
     clean = baseUrl.replace(/\/+$/, "") + clean;
   }
-  if (clean.includes("/contents/videos_screenshots/")) {
-    return clean.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg");
-  }
   return clean;
+}
+
+export function upgradeRule34ImageUrl(url: string, baseUrl?: string): string {
+  return normalizeRule34ThumbUrl(url, baseUrl);
 }
 
 async function getBase(kvStore, axios) {
@@ -146,7 +170,12 @@ async function getBase(kvStore, axios) {
     } catch (e) {}
     try {
       var learned = await kvStore.get("rule34video_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
+      if (
+        learned &&
+        typeof learned === "string" &&
+        /^https:\/\//i.test(learned.trim()) &&
+        learned.indexOf("vega-tv.vercel.app") === -1
+      ) {
         return learned.trim().replace(/\/+$/, "");
       }
     } catch (e) {}
@@ -187,16 +216,19 @@ async function getBase(kvStore, axios) {
 
 function updateLearnedDomain(res, baseUrl, kvStore) {
   try {
+    var body = res && typeof res.data === "string" ? res.data : "";
+    if (!body || !/item\s+thumb|data-video-card-id|flashvars|rule34video/i.test(body)) return;
     var finalUrl =
       (res && res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
       (res && res.config && res.config.url);
-    if (finalUrl && typeof finalUrl === "string" && HTTP_ORIGIN_RE.test(finalUrl)) {
+    if (finalUrl && typeof finalUrl === "string" && /^https:\/\//i.test(finalUrl)) {
       var parsed = new URL(finalUrl);
       var origin = parsed.origin;
       if (
         origin &&
-        HTTP_ORIGIN_RE.test(origin) &&
+        /^https:\/\//i.test(origin) &&
         origin !== baseUrl &&
+        origin.indexOf("vega-tv.vercel.app") === -1 &&
         kvStore &&
         typeof kvStore.set === "function"
       ) {
@@ -280,21 +312,30 @@ async function parseVideoGrid(options) {
     }
 
     var notFoundHit = false;
+    var blockedByDdos = false;
     for (var ui = 0; ui < urlsToTry.length && !res; ui++) {
       if (signal && signal.aborted) return [];
       for (var attempt = 0; attempt < 2; attempt++) {
         if (signal && signal.aborted) return [];
         try {
-          res = await axios.get(urlsToTry[ui], {
+          var directRes = await axios.get(urlsToTry[ui], {
             timeout: 12000,
             headers: Object.assign({}, commonHeaders || {}, {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              "User-Agent": CHROME_UA,
+              Accept:
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
+              "Upgrade-Insecure-Requests": "1",
               Referer: baseUrl + "/",
             }),
             signal: signal,
             maxRedirects: 5,
           });
+          if (directRes && typeof directRes.data === "string" && isDdosChallengeHtml(directRes.data)) {
+            blockedByDdos = true;
+            break;
+          }
+          res = directRes;
           break;
         } catch (errTry) {
           lastErr = errTry;
@@ -308,7 +349,11 @@ async function parseVideoGrid(options) {
           if (errTry && (errTry.name === "AbortError" || errTry.code === "ERR_CANCELED")) return [];
           // A DDoS-Guard block (403/503) or hard rate limit will not
           // clear within 350 ms - retrying just doubles the requests.
-          if (status === 403 || status === 503 || status === 429) break;
+          if (status === 403 || status === 503) {
+            blockedByDdos = true;
+            break;
+          }
+          if (status === 429) break;
           if (attempt === 0) {
             await new Promise(function (r) {
               setTimeout(r, 350);
@@ -317,6 +362,22 @@ async function parseVideoGrid(options) {
         }
       }
       if (notFoundHit && ui === 0 && urlsToTry.length === 1) return [];
+      if (blockedByDdos && !res && !(signal && signal.aborted)) {
+        try {
+          var proxyRes = await axios.get(buildProxyUrl(urlsToTry[ui], baseUrl), {
+            timeout: 12000,
+            signal: signal,
+            maxRedirects: 3,
+          });
+          if (proxyRes && typeof proxyRes.data === "string" && !isDdosChallengeHtml(proxyRes.data)) {
+            res = proxyRes;
+            blockedByDdos = false;
+            break;
+          }
+        } catch (eProxy) {
+          if (signal && signal.aborted) return [];
+        }
+      }
     }
     if (!res) {
       if (notFoundHit) return [];
@@ -326,7 +387,7 @@ async function parseVideoGrid(options) {
     updateLearnedDomain(res, baseUrl, kvStore);
 
     var html = res.data;
-    if (typeof html !== "string" || !html) return [];
+    if (typeof html !== "string" || !html || isDdosChallengeHtml(html)) return [];
     var $ = cheerio.load(html);
     var posts = [];
     var seenVideoIds = new Set();
@@ -426,6 +487,7 @@ async function parseVideoGrid(options) {
 
     return posts;
   } catch (err) {
+    if ((signal && signal.aborted) || (err && (err.name === "AbortError" || err.code === "ERR_CANCELED"))) return [];
     console.error("Rule34Video posts error:", err && err.message ? err.message : err);
     return [];
   }
@@ -739,7 +801,7 @@ const getPostsImpl = async function (params) {
   var targetUrl2;
   var cleanFilter = String(filter || "").trim();
   if (!cleanFilter || cleanFilter === "homepage" || cleanFilter === "/?home=1" || cleanFilter === "/") {
-    targetUrl2 = page <= 1 ? baseUrl + "/" : baseUrl + "/" + page + "/";
+    targetUrl2 = page <= 1 ? baseUrl + "/" : baseUrl + "/latest-updates/" + page + "/";
   } else {
     var pathPart = cleanFilter.charAt(0) === "/" ? cleanFilter : "/" + cleanFilter;
     if (pathPart.includes("?")) {
