@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.15
+// @vega-version 2.4.16
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -29,6 +29,12 @@ var DEFAULT_BASE_URL = "https://www.pornhub.org";
 var BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
 var DDOS_KEYS_CACHE_KEY = "pornhub_ddosKeysV1";
 var HTTP_ORIGIN_RE = /^https?:\/\//i;
+var RELAY_BASE = "https://vega-tv.vercel.app";
+var RELAY_ORIGIN = "https://www.pornhub.org";
+function relayUrl(url) {
+  if (!url || !HTTP_ORIGIN_RE.test(url)) return "";
+  return RELAY_BASE + "/api/proxy?referer=" + encodeURIComponent(RELAY_ORIGIN + "/") + "&origin=" + encodeURIComponent(RELAY_ORIGIN) + "&url=" + encodeURIComponent(url);
+}
 var memoryCache = { data: null, expiresAt: 0 };
 var ddosKeysMemory = null;
 async function getBase(kvStore) {
@@ -379,6 +385,10 @@ var getStream = async function(params) {
     mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
     hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
   } else {
+    hlsDefs.forEach((v) => {
+      const relayed = relayUrl(v.url);
+      if (relayed) pushStream(`HLS ${v.quality}p (Relay Fast)`, relayed, "m3u8", v.quality);
+    });
     hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
     mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
   }

@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.21
+// @vega-version 2.4.22
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -167,6 +167,7 @@ var getStream = async function({
       Referer: `${workingBase}/`,
       "User-Agent": ua
     };
+    streamHeaders.Referer = `${workingBase}/`;
     const streams = [];
     const highMatch = html.match(
       /html5player\.setVideoUrlHigh\s*\(\s*['"]([^'"]+)['"]\s*\)/i
@@ -274,21 +275,21 @@ var getStream = async function({
       }
       streams.push(...hlsVariants);
     } else {
+      if (highMatch && highMatch[1]) {
+        streams.push({
+          server: "Direct MP4 (High Speed)",
+          link: highMatch[1],
+          type: "mp4",
+          quality: "1080",
+          headers: streamHeaders
+        });
+      }
       if (masterHlsUrl) {
         streams.push({
           server: "Auto Adaptive (Master HLS - High Speed)",
           link: masterHlsUrl,
           type: "m3u8",
           quality: "auto",
-          headers: streamHeaders
-        });
-      }
-      if (highMatch && highMatch[1]) {
-        streams.push({
-          server: "Direct MP4 (High Speed 60Mbps)",
-          link: highMatch[1],
-          type: "mp4",
-          quality: "1080",
           headers: streamHeaders
         });
       }

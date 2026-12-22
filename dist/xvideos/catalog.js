@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.21
+// @vega-version 2.4.22
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
