@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.12
+// @vega-version 2.4.13
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -33,7 +33,7 @@ var getSettingsSchema = async function({
       key: "baseUrlOverride",
       type: "text",
       label: "Custom Domain / Mirror",
-      description: "Default: https://rule34video.com. Override if blocked or changed (e.g. https://rule34video.com)",
+      description: "Default: https://rule34video.com. Override if blocked or changed (origin only, no trailing path \u2014 e.g. https://rule34video.com).",
       placeholder: "https://rule34video.com",
       defaultValue: "https://rule34video.com"
     },
@@ -41,7 +41,7 @@ var getSettingsSchema = async function({
       key: "only3D",
       type: "toggle",
       label: "3D content only",
-      description: "When on, every category shows only 3D / animation videos (3D, CGI, SFM, MMD, Blender, animation and more). Videos under 2 minutes are hidden. Categories stay the same \u2014 only the content changes.",
+      description: "When on, every category shows only 3D videos (3D, CGI, SFM, MMD, Blender, Koikatsu). Videos under 2 minutes are hidden. Categories stay the same \u2014 only the content changes.",
       defaultValue: false
     }
   ];

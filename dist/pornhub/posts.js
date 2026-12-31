@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.16
+// @vega-version 2.4.17
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -383,6 +383,252 @@ var categories_config_default = {
   ]
 };
 
+// providers/http.ts
+var DESKTOP_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var DESKTOP_SEC_CH_UA = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+var CLIENT_HINT_KEYS = /* @__PURE__ */ new Set([
+  "user-agent",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "sec-ch-ua-full-version-list"
+]);
+function stripKeysCaseInsensitive(source, blocked) {
+  const out = {};
+  if (!source || typeof source !== "object") return out;
+  for (const [key, value] of Object.entries(source)) {
+    if (value == null) continue;
+    if (blocked.has(key.toLowerCase())) continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+function buildDesktopHeaders(commonHeaders, extra) {
+  const base = stripKeysCaseInsensitive(commonHeaders, CLIENT_HINT_KEYS);
+  const out = {
+    ...base,
+    "sec-ch-ua": DESKTOP_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "User-Agent": DESKTOP_CHROME_UA
+  };
+  if (extra && typeof extra === "object") {
+    for (const [key, value] of Object.entries(extra)) {
+      if (value == null) continue;
+      if (CLIENT_HINT_KEYS.has(key.toLowerCase())) {
+        for (const existing of Object.keys(out)) {
+          if (existing.toLowerCase() === key.toLowerCase()) delete out[existing];
+        }
+      }
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+function raceWithTimeout(promise, timeoutMs, signal) {
+  if (signal && signal.aborted) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    err.code = "ERR_CANCELED";
+    return Promise.reject(err);
+  }
+  if (!timeoutMs || timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      err.code = "ERR_CANCELED";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      const err = new Error(`Request timed out after ${timeoutMs}ms`);
+      err.name = "TimeoutError";
+      err.code = "ETIMEDOUT";
+      reject(err);
+    }, timeoutMs);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        reject(err);
+      }
+    );
+  });
+}
+function isAbortError(err, signal) {
+  if (signal && signal.aborted) return true;
+  if (!err) return false;
+  return err.name === "AbortError" || err.code === "ERR_CANCELED";
+}
+function isPrivateIpv4Parts(parts) {
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateOrLocalHostname(rawHost) {
+  let host = String(rawHost || "").trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".arpa")) {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const parts = host.split(".").map((p) => Number(p));
+    if (parts.every((p) => Number.isInteger(p) && p >= 0 && p <= 255)) {
+      return isPrivateIpv4Parts(parts);
+    }
+    return true;
+  }
+  if (host.includes(":")) {
+    return host === "::" || host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb") || host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") || host.startsWith("::ffff:192.168.") || host.startsWith("::ffff:169.254.");
+  }
+  if (!host.includes(".")) return true;
+  return false;
+}
+function normalizeValidOrigin(rawUrl, opts) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  const requireHttps = opts && opts.requireHttps !== void 0 ? opts.requireHttps : true;
+  if (requireHttps ? parsed.protocol !== "https:" : parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "";
+  }
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  if (opts && opts.allowedHostRe && !opts.allowedHostRe.test(parsed.hostname.toLowerCase())) {
+    return "";
+  }
+  return parsed.origin.replace(/\/+$/, "");
+}
+function normalizeSafeHttpUrl(rawUrl, baseUrl) {
+  if (typeof rawUrl !== "string") return "";
+  let trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("//")) {
+    trimmed = "https:" + trimmed;
+  } else if (/^(?:javascript|data|mailto|tel|vbscript|blob|file|intent):/i.test(trimmed)) {
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  return parsed.href;
+}
+function extractFinalUrl(res, fallback = "") {
+  const candidates = [
+    res && res.url,
+    res && res.request && res.request.responseURL,
+    res && res.request && res.request.res && res.request.res.responseUrl
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && /^https?:\/\//i.test(c)) {
+      return c;
+    }
+  }
+  return fallback;
+}
+function fnv1aHex(input) {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+function safeKvKey(prefix, suffix, maxLen = 210) {
+  const cleanSuffix = String(suffix || "");
+  const full = prefix + cleanSuffix;
+  if (full.length <= maxLen) return full;
+  const hash = fnv1aHex(cleanSuffix);
+  const avail = Math.max(0, maxLen - prefix.length - 10);
+  return prefix + cleanSuffix.slice(0, avail) + "_" + hash;
+}
+var NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "-",
+  mdash: "-",
+  hellip: "...",
+  lsquo: "'",
+  rsquo: "'",
+  ldquo: '"',
+  rdquo: '"'
+};
+function decodeHtmlEntities(input) {
+  if (input == null) return "";
+  const str = String(input);
+  if (str.indexOf("&") === -1) return str;
+  return str.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    if (ent[0] === "#") {
+      const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 1114111) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return full;
+        }
+      }
+      return full;
+    }
+    const mapped = NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== void 0 ? mapped : full;
+  });
+}
+
 // providers/threeD.ts
 var THREE_D_TOGGLE_KEY = "only3D";
 var CAT_POOL_META_KEY = "catPoolMetaV1";
@@ -409,90 +655,137 @@ async function kvSetJson(kvStore, key, value) {
     return false;
   }
 }
-var POOL_CHUNK_SIZE = 500;
+var POOL_CHUNK_SIZE = 400;
+var POOL_CHUNK_MAX_BYTES = 75e4;
+function safePageNum(value) {
+  var n = Math.floor(Number(value));
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+function chunkKeyFor(baseKey, gen, index) {
+  return gen ? baseKey + ":g" + gen + ":c" + index : baseKey + ":c" + index;
+}
 async function readChunkedPool(kvStore, baseKey) {
   var meta = await kvGetJson(kvStore, baseKey);
   if (!meta || typeof meta !== "object") return null;
   var chunkCount = typeof meta.chunkCount === "number" ? meta.chunkCount : 0;
+  var gen = typeof meta.gen === "string" ? meta.gen : "";
   var posts = [];
   for (var i = 0; i < chunkCount; i++) {
-    var chunk = await kvGetJson(kvStore, baseKey + ":c" + i);
-    if (chunk && Array.isArray(chunk.posts)) {
-      for (var j = 0; j < chunk.posts.length; j++) {
-        posts.push(chunk.posts[j]);
-      }
+    var chunk = await kvGetJson(kvStore, chunkKeyFor(baseKey, gen, i));
+    if (!chunk || !Array.isArray(chunk.posts)) return null;
+    for (var j = 0; j < chunk.posts.length; j++) {
+      posts.push(chunk.posts[j]);
     }
   }
   return { meta, posts };
 }
 async function writeChunkedPool(kvStore, baseKey, posts, meta) {
-  var chunkCount = Math.ceil(posts.length / POOL_CHUNK_SIZE);
-  for (var i = 0; i < chunkCount; i++) {
-    var slice = posts.slice(i * POOL_CHUNK_SIZE, (i + 1) * POOL_CHUNK_SIZE);
-    var ok = await kvSetJson(kvStore, baseKey + ":c" + i, { posts: slice });
+  var prevMeta = await kvGetJson(kvStore, baseKey);
+  var newGen = Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
+  var chunks = [];
+  var current = [];
+  var currentBytes = 12;
+  for (var p = 0; p < posts.length; p++) {
+    var item = posts[p];
+    var itemBytes = 0;
+    try {
+      itemBytes = JSON.stringify(item).length + 2;
+    } catch (e) {
+      continue;
+    }
+    if (current.length > 0 && (current.length >= POOL_CHUNK_SIZE || currentBytes + itemBytes > POOL_CHUNK_MAX_BYTES)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 12;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+  for (var i = 0; i < chunks.length; i++) {
+    var ok = await kvSetJson(kvStore, chunkKeyFor(baseKey, newGen, i), { posts: chunks[i] });
     if (!ok) return false;
   }
   var fullMeta = {};
-  for (var k in meta) fullMeta[k] = meta[k];
-  fullMeta.chunkCount = chunkCount;
-  return await kvSetJson(kvStore, baseKey, fullMeta);
+  for (var k in meta) {
+    if (Object.prototype.hasOwnProperty.call(meta, k)) fullMeta[k] = meta[k];
+  }
+  fullMeta.gen = newGen;
+  fullMeta.chunkCount = chunks.length;
+  var metaOk = await kvSetJson(kvStore, baseKey, fullMeta);
+  if (metaOk && prevMeta && typeof prevMeta.chunkCount === "number" && typeof kvStore.delete === "function") {
+    var oldGen = typeof prevMeta.gen === "string" ? prevMeta.gen : "";
+    for (var oldIdx = 0; oldIdx < prevMeta.chunkCount; oldIdx++) {
+      try {
+        await kvStore.delete(chunkKeyFor(baseKey, oldGen, oldIdx));
+      } catch (e) {
+      }
+    }
+  }
+  return metaOk;
 }
 async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
   var now = Date.now();
-  var cached = await kvGetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp);
-  if (cached && cached.tp === tp && Array.isArray(cached.posts) && cached.ts && now - cached.ts < CAT_POOL_TTL_MS) {
+  var poolKey = safeKvKey(CAT_POOL_KEY + ":", filter + ":" + tp, 190);
+  var metaKey = safeKvKey(CAT_POOL_META_KEY + ":", filter, 190);
+  var cached = await readChunkedPool(kvStore, poolKey);
+  if (cached && cached.meta && cached.meta.tp === tp && Array.isArray(cached.posts) && cached.meta.ts && now - cached.meta.ts < CAT_POOL_TTL_MS) {
     return cached.posts;
   }
   var rawPosts = await fetchTermPage(tp) || [];
   if (rawPosts.length === 0) {
     return [];
   }
-  var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
+  var meta = await kvGetJson(kvStore, metaKey);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
-  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
-  var seenKeys = tp > 1 && freshMeta && Array.isArray(meta.seenKeys) ? meta.seenKeys.slice() : [];
-  var seenMap = {};
-  for (var si = 0; si < seenKeys.length; si++) {
-    seenMap[seenKeys[si]] = true;
+  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes.slice() : [];
+  var seenHashes = tp > 1 && freshMeta && Array.isArray(meta.seenHashes) ? meta.seenHashes.slice() : [];
+  var seenMap = /* @__PURE__ */ Object.create(null);
+  for (var si = 0; si < seenHashes.length; si++) {
+    seenMap[seenHashes[si]] = true;
   }
   var posts = [];
   for (var pi = 0; pi < rawPosts.length; pi++) {
     var p = rawPosts[pi];
     if (!p || !p.link) continue;
     var k = normalizeLink(p.link);
-    if (!k || seenMap[k]) continue;
-    seenMap[k] = true;
-    seenKeys.push(k);
+    if (!k) continue;
+    var kh = fnv1aHex(k);
+    if (seenMap[kh]) continue;
+    seenMap[kh] = true;
+    seenHashes.push(kh);
     posts.push(p);
   }
-  if (seenKeys.length > 3e3) {
-    seenKeys = seenKeys.slice(-3e3);
+  if (seenHashes.length > 5e3) {
+    seenHashes = seenHashes.slice(-5e3);
   }
   while (sizes.length < tp) sizes.push(0);
   sizes[tp - 1] = posts.length;
-  await kvSetJson(kvStore, CAT_POOL_META_KEY + ":" + filter, {
-    sizes,
-    seenKeys,
-    ts: now
-  });
-  await kvSetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp, {
+  var wrotePool = await writeChunkedPool(kvStore, poolKey, posts, {
     tp,
-    posts,
     ts: now
   });
+  if (wrotePool) {
+    await kvSetJson(kvStore, metaKey, {
+      sizes,
+      seenHashes,
+      ts: now
+    });
+  }
   return posts;
 }
 async function getPooledCategoryPage(opts) {
   var kvStore = opts.kvStore;
   var filter = opts.filter;
-  var page = Math.max(1, opts.page || 1);
+  var page = safePageNum(opts.page);
   var fetchTermPage = opts.fetchTermPage;
   var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var PAGE = CAT_POOL_PAGE_SIZE;
   var globalStart = (page - 1) * PAGE;
   var now = Date.now();
   try {
-    var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
+    var metaKey = safeKvKey(CAT_POOL_META_KEY + ":", filter, 190);
+    var meta = await kvGetJson(kvStore, metaKey);
     var sizes = meta && Array.isArray(meta.sizes) ? meta.sizes : [];
     if (!meta || !meta.ts || now - meta.ts > CAT_POOL_TTL_MS) sizes = [];
     var acc = 0;
@@ -527,8 +820,16 @@ async function getPooledCategoryPage(opts) {
         continue;
       }
       var take = pool.slice(curOffset, curOffset + remaining);
-      for (var k = 0; k < take.length; k++) result.push(take[k]);
-      remaining -= take.length;
+      for (var k = 0; k < take.length; k++) {
+        var item = take[k];
+        if (!item) continue;
+        if (minDuration > 0) {
+          var d = parsePostDurationSeconds(item);
+          if (d > 0 && d < minDuration) continue;
+        }
+        result.push(item);
+      }
+      remaining = PAGE - result.length;
       curOffset += take.length;
       if (curOffset >= pool.length) {
         curTp++;
@@ -537,10 +838,15 @@ async function getPooledCategoryPage(opts) {
         break;
       }
     }
-    return minDuration > 0 ? keepLongEnough(result) : result;
+    return result;
   } catch (e) {
     var fallback = await fetchTermPage(Math.max(1, page)) || [];
-    return fallback.slice(0, PAGE);
+    var out = minDuration > 0 ? fallback.filter(function(p) {
+      if (!p) return false;
+      var d2 = parsePostDurationSeconds(p);
+      return d2 === 0 || d2 >= minDuration;
+    }) : fallback;
+    return out.slice(0, PAGE);
   }
 }
 var SEARCH_POOL_KEY = "searchPoolV1";
@@ -549,7 +855,8 @@ var SEARCH_POOL_PAGE_SIZE = 60;
 async function getPooledSearchPage(opts) {
   var kvStore = opts.kvStore;
   var query = opts.query || "";
-  var page = Math.max(1, opts.page || 1);
+  var page = safePageNum(opts.page);
+  var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
   var shouldStop = opts.shouldStop;
@@ -560,7 +867,7 @@ async function getPooledSearchPage(opts) {
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
-  var key = SEARCH_POOL_KEY + ":" + query;
+  var key = safeKvKey(SEARCH_POOL_KEY + ":", query, 190);
   try {
     var loaded = await readChunkedPool(kvStore, key);
     var cached = null;
@@ -595,6 +902,7 @@ async function getPooledSearchPage(opts) {
     var reqStart = isFirstServe ? maxFetchesPerCall > 0 ? nextStart : (page - 1) * PAGE : pageStarts[page];
     var wantEnd = isFirstServe ? maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE) : pageEnds[page] !== void 0 && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE;
     var fetchesThisCall = 0;
+    var hadTransientError = false;
     if (useTerms) {
       var nTerms = terms.length;
       if (!termPages || termPages.length !== nTerms) {
@@ -611,6 +919,7 @@ async function getPooledSearchPage(opts) {
         curTermIdx = 0;
       }
       var emptyTermStreak = 0;
+      var retryGap = Math.max(400, fetchGapMs || 0);
       while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
         if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
@@ -635,26 +944,49 @@ async function getPooledSearchPage(opts) {
         var currentTerm = terms[activeIdx];
         var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        var fetchErrored = false;
         fetchesThisCall++;
         try {
-          pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
+          var rawRes = await fetchTermPage(currentTerm, reqPage);
+          if (rawRes === null) {
+            fetchErrored = true;
+            pagePosts = [];
+          } else {
+            pagePosts = rawRes || [];
+          }
         } catch (e) {
+          fetchErrored = true;
           pagePosts = [];
         }
-        var retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
+        var retireNow = !fetchErrored && pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
         if (pagePosts.length === 0 && !retireNow && !(typeof shouldStop === "function" && shouldStop()) && !(maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall)) {
           fetchesThisCall++;
           try {
             await new Promise(function(r) {
-              setTimeout(r, 400);
+              setTimeout(r, retryGap);
             });
-            pagePosts = await fetchTermPage(currentTerm, reqPage) || [];
+            var rawRetry = await fetchTermPage(currentTerm, reqPage);
+            if (rawRetry === null) {
+              fetchErrored = true;
+              pagePosts = [];
+            } else {
+              fetchErrored = false;
+              pagePosts = rawRetry || [];
+            }
           } catch (e) {
+            fetchErrored = true;
             pagePosts = [];
           }
-          retireNow = pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
+          retireNow = !fetchErrored && pagePosts.length === 0 && typeof shouldRetireTerm === "function" && shouldRetireTerm(currentTerm, reqPage);
         }
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (fetchErrored && pagePosts.length === 0) {
+          hadTransientError = true;
+          curTermIdx = (activeIdx + 1) % nTerms;
+          emptyTermStreak++;
+          if (pool.length === 0 && emptyTermStreak >= 4) break;
+          continue;
+        }
         termPages[activeIdx] = reqPage + 1;
         curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
@@ -686,9 +1018,17 @@ async function getPooledSearchPage(opts) {
         if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
+        var siteErrored = false;
         try {
-          pagePosts = await fetchSitePage(sp) || [];
+          var rawSiteRes = await fetchSitePage(sp);
+          if (rawSiteRes === null) {
+            siteErrored = true;
+            pagePosts = [];
+          } else {
+            pagePosts = rawSiteRes || [];
+          }
         } catch (e) {
+          siteErrored = true;
           pagePosts = [];
         }
         if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
@@ -696,13 +1036,25 @@ async function getPooledSearchPage(opts) {
             await new Promise(function(r) {
               setTimeout(r, 400);
             });
-            pagePosts = await fetchSitePage(sp) || [];
+            var rawSiteRetry = await fetchSitePage(sp);
+            if (rawSiteRetry === null) {
+              siteErrored = true;
+              pagePosts = [];
+            } else {
+              siteErrored = false;
+              pagePosts = rawSiteRetry || [];
+            }
           } catch (e) {
+            siteErrored = true;
             pagePosts = [];
           }
         }
-        fetchedPages = sp;
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (siteErrored && pagePosts.length === 0) {
+          hadTransientError = true;
+          break;
+        }
+        fetchedPages = sp;
         if (pagePosts.length === 0) {
           emptyStreak++;
           if (emptyStreak >= 3) break;
@@ -738,21 +1090,23 @@ async function getPooledSearchPage(opts) {
     } else if (isFirstServe && slice.length === 0) {
       delete pageStarts[page];
     }
-    await writeChunkedPool(kvStore, key, pool, {
-      rr: useTerms ? 1 : 0,
-      fetchedPages,
-      curTermIdx,
-      curTermPage,
-      termPages,
-      termEmpty,
-      termDup,
-      termDone,
-      nextStart,
-      pageStarts,
-      pageEnds,
-      ts: now
-    });
-    return keepLongEnough(slice);
+    if (pool.length > 0 || !hadTransientError) {
+      await writeChunkedPool(kvStore, key, pool, {
+        rr: useTerms ? 1 : 0,
+        fetchedPages,
+        curTermIdx,
+        curTermPage,
+        termPages,
+        termEmpty,
+        termDup,
+        termDone,
+        nextStart,
+        pageStarts,
+        pageEnds,
+        ts: now
+      });
+    }
+    return minDuration > 0 ? keepLongEnough(slice) : slice.filter(Boolean);
   } catch (e) {
     if (typeof fetchSitePage === "function") {
       var fallback = await fetchSitePage(page) || [];
@@ -921,7 +1275,8 @@ function buildCategoryTerms() {
 }
 var CATEGORY_TERMS = buildCategoryTerms();
 function dedupePosts(posts) {
-  var seen = {};
+  if (!Array.isArray(posts)) return [];
+  var seen = /* @__PURE__ */ Object.create(null);
   var out = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
@@ -938,35 +1293,39 @@ async function dedupeAcrossPages(kvStore, key, posts, page) {
   if (!kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
     return clean;
   }
-  var pNum = Math.max(1, page || 1);
-  var storeKey = "seenPageLinksV1:" + key;
+  var pNum = safePageNum(page);
+  var storeKey = safeKvKey("seenPageLinksV1:", String(key || "").trim().toLowerCase(), 210);
   var now = Date.now();
   try {
     if (pNum === 1) {
-      var keys1 = clean.map(function(x) {
-        return normalizeLink(x.link);
-      }).filter(Boolean);
-      await kvSetJson(kvStore, storeKey, { keys: keys1.slice(-2500), ts: now });
+      if (clean.length > 0) {
+        var hashes1 = clean.map(function(x) {
+          return normalizeLink(x.link);
+        }).filter(Boolean).map(fnv1aHex);
+        await kvSetJson(kvStore, storeKey, { hashes: hashes1.slice(-5e3), ts: now });
+      }
       return clean;
     }
     var saved = await kvGetJson(kvStore, storeKey);
-    var prevKeys = saved && Array.isArray(saved.keys) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS ? saved.keys : [];
-    var seenMap = {};
-    for (var i = 0; i < prevKeys.length; i++) {
-      seenMap[prevKeys[i]] = true;
+    var prevHashes = saved && Array.isArray(saved.hashes) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS ? saved.hashes : [];
+    var seenMap = /* @__PURE__ */ Object.create(null);
+    for (var i = 0; i < prevHashes.length; i++) {
+      seenMap[prevHashes[i]] = true;
     }
     var fresh = [];
-    var newKeys = prevKeys.slice();
+    var newHashes = prevHashes.slice();
     for (var j = 0; j < clean.length; j++) {
       var item = clean[j];
       var k = normalizeLink(item.link);
-      if (!k || seenMap[k]) continue;
-      seenMap[k] = true;
-      newKeys.push(k);
+      if (!k) continue;
+      var kh = fnv1aHex(k);
+      if (seenMap[kh]) continue;
+      seenMap[kh] = true;
+      newHashes.push(kh);
       fresh.push(item);
     }
     if (fresh.length > 0) {
-      await kvSetJson(kvStore, storeKey, { keys: newKeys.slice(-2500), ts: now });
+      await kvSetJson(kvStore, storeKey, { hashes: newHashes.slice(-5e3), ts: now });
     }
     return fresh;
   } catch (e) {
@@ -976,7 +1335,7 @@ async function dedupeAcrossPages(kvStore, key, posts, page) {
 function parsePostDurationSeconds(p) {
   if (!p) return 0;
   if (typeof p._dur === "number" && p._dur > 0) return p._dur;
-  var text = String(p.tag || p.cornerTag || "");
+  var text = [p.tag, p.cornerTag].filter(Boolean).join(" ");
   if (!text) return 0;
   var hms = text.match(/\b(\d+):(\d{1,2}):(\d{2})\b/);
   if (hms) {
@@ -987,7 +1346,7 @@ function parsePostDurationSeconds(p) {
     return parseInt(ms[1], 10) * 60 + parseInt(ms[2], 10);
   }
   var total = 0;
-  var h = text.match(/(\d+)\s*h/i);
+  var h = text.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
   var m = text.match(/(\d+)\s*min/i);
   var s = text.match(/(\d+)\s*sec/i);
   if (h) total += parseInt(h[1], 10) * 3600;
@@ -996,7 +1355,8 @@ function parsePostDurationSeconds(p) {
   return total;
 }
 function keepLongEnough(posts) {
-  return (posts || []).filter(function(p) {
+  return (Array.isArray(posts) ? posts : []).filter(function(p) {
+    if (!p) return false;
     var d = parsePostDurationSeconds(p);
     return d === 0 || d >= 120;
   });
@@ -1011,11 +1371,12 @@ function wordCount(text) {
   return n ? n.split(" ").length : 0;
 }
 function stripTrailingDuration(title) {
-  return String(title || "").replace(/\s+\d{1,2}:\d{2}\s*$/, "").replace(/\s+\d+\s*min\s*$/i, "").trim();
+  return String(title || "").replace(/\s+\d{1,2}:\d{2}(?::\d{2})?\s*$/, "").replace(/\s+\d+\s*(?:min|mins|hr|hrs|sec)\s*$/i, "").trim();
 }
 function isYearLike(num) {
   return Number.isInteger(num) && num >= 1900 && num <= 2100;
 }
+var NON_PART_SUFFIX_RE = /^(?:p|k|d|fps|hz|yo|y\.?o\.?|st|nd|rd|th|min|mins|sec|secs|h|hr|hrs|some|gb|mb|x|bit)\b/i;
 function parsePartTitle(title) {
   var clean = stripTrailingDuration(title);
   if (!clean) return null;
@@ -1034,12 +1395,12 @@ function parsePartTitle(title) {
     }
   }
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|episode|ep\.?|chapter|ch\.?|season|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
     var num1 = parseFloat(m[2]);
-    if (base1 && wordCount(base1) >= 2 && num1 < 1e3) {
+    if (base1 && wordCount(base1) >= 2 && num1 < 1e3 && !isYearLike(num1)) {
       return {
         base: base1,
         baseKey: normalizeBase(base1),
@@ -1053,30 +1414,35 @@ function parsePartTitle(title) {
   if (m) {
     var base2 = m[1].trim();
     var num2 = parseFloat(m[2]);
-    if (base2 && wordCount(base2) >= 2 && num2 < 1e3 && !isYearLike(num2)) {
+    var rest2 = (m[3] || "").trim();
+    if (base2 && wordCount(base2) >= 2 && num2 < 1e3 && !isYearLike(num2) && !NON_PART_SUFFIX_RE.test(rest2)) {
       return {
         base: base2,
         baseKey: normalizeBase(base2),
         partNum: num2,
         partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim()
+        subtitle: rest2
       };
     }
   }
-  m = clean.match(/^(.*?)\s+(\d+(?:\.\d+)?)\s*[-–—]?\s*(.*)$/);
-  if (m) {
-    var base3 = m[1].trim();
-    var num3 = parseFloat(m[2]);
-    if (base3 && wordCount(base3) >= 2 && num3 < 1e3 && !isYearLike(num3)) {
-      return {
-        base: base3,
-        baseKey: normalizeBase(base3),
-        partNum: num3,
-        partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim()
+  var bareRe = /\s+(\d+(?:\.\d+)?)(?=\s|$|[-–—:.,)!?])/g;
+  var lastValid = null;
+  var bm;
+  while ((bm = bareRe.exec(clean)) !== null) {
+    var candBase = clean.slice(0, bm.index).trim();
+    var candNum = parseFloat(bm[1]);
+    var candRest = clean.slice(bm.index + bm[0].length).replace(/^\s*[-–—]?\s*/, "").trim();
+    if (candBase && wordCount(candBase) >= 2 && candNum < 1e3 && !isYearLike(candNum) && !NON_PART_SUFFIX_RE.test(candRest)) {
+      lastValid = {
+        base: candBase,
+        baseKey: normalizeBase(candBase),
+        partNum: candNum,
+        partLabel: "Part " + bm[1],
+        subtitle: candRest
       };
     }
   }
+  if (lastValid) return lastValid;
   return null;
 }
 function naturalCompare(a, b) {
@@ -1107,7 +1473,7 @@ function sortParts(parts) {
 function groupSeriesPosts(posts) {
   var input = Array.isArray(posts) ? posts : [];
   if (input.length === 0) return [];
-  var groups = {};
+  var groups = /* @__PURE__ */ Object.create(null);
   var groupOrder = [];
   var singles = [];
   var parsedByIndex = [];
@@ -1137,7 +1503,7 @@ function groupSeriesPosts(posts) {
       singles.push({ post: p, index: i, parsed });
     }
   }
-  var liveGroups = {};
+  var liveGroups = /* @__PURE__ */ Object.create(null);
   for (var g = 0; g < groupOrder.length; g++) {
     var grp = groups[groupOrder[g]];
     if (grp.parts.length >= 2) {
@@ -1149,7 +1515,7 @@ function groupSeriesPosts(posts) {
       }
     }
   }
-  var attached = {};
+  var attached = /* @__PURE__ */ Object.create(null);
   var remainingSingles = [];
   for (var s = 0; s < singles.length; s++) {
     var entry = singles[s];
@@ -1193,8 +1559,8 @@ function groupSeriesPosts(posts) {
     }
   }
   var out = [];
-  var emittedGroups = {};
-  var singleByIndex = {};
+  var emittedGroups = /* @__PURE__ */ Object.create(null);
+  var singleByIndex = /* @__PURE__ */ Object.create(null);
   for (var r = 0; r < remainingSingles.length; r++) {
     singleByIndex[remainingSingles[r].index] = remainingSingles[r].post;
   }
@@ -1230,82 +1596,15 @@ function groupSeriesPosts(posts) {
 // providers/pornhub/posts.ts
 var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://www.pornhub.org";
+var PORNHUB_HOST_RE = /(?:^|\.)pornhub\.(?:org|com|net)$/i;
 var memoryCache = { data: null, expiresAt: 0 };
 var BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
-var HTTP_ORIGIN_RE = /^https?:\/\//i;
-var NAMED_ENTITIES = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-  nbsp: " ",
-  ndash: "\u2013",
-  mdash: "\u2014",
-  lsquo: "\u2018",
-  rsquo: "\u2019",
-  ldquo: "\u201C",
-  rdquo: "\u201D",
-  hellip: "\u2026",
-  copy: "\xA9",
-  reg: "\xAE",
-  trade: "\u2122",
-  times: "\xD7",
-  divide: "\xF7",
-  larr: "\u2190",
-  rarr: "\u2192",
-  uarr: "\u2191",
-  darr: "\u2193",
-  Agrave: "\xC0",
-  Aacute: "\xC1",
-  Acirc: "\xC2",
-  Atilde: "\xC3",
-  Auml: "\xC4",
-  Ccedil: "\xC7",
-  Egrave: "\xC8",
-  Eacute: "\xC9",
-  Ecirc: "\xCA",
-  Iacute: "\xCD",
-  Ntilde: "\xD1",
-  Oacute: "\xD3",
-  Ouml: "\xD6",
-  Uacute: "\xDA",
-  Uuml: "\xDC",
-  agrave: "\xE0",
-  aacute: "\xE1",
-  acirc: "\xE2",
-  atilde: "\xE3",
-  auml: "\xE4",
-  ccedil: "\xE7",
-  egrave: "\xE8",
-  eacute: "\xE9",
-  ecirc: "\xEA",
-  iacute: "\xED",
-  ntilde: "\xF1",
-  oacute: "\xF3",
-  ouml: "\xF6",
-  uacute: "\xFA",
-  uuml: "\xFC",
-  szlig: "\xDF"
-};
-function decodeHtmlEntities(input) {
-  var s = String(input == null ? "" : input);
+function decodeHtmlEntities2(input) {
+  if (input == null) return "";
+  var s = typeof input === "string" ? input : String(input);
   if (s.indexOf("&") === -1) return s;
   for (var pass = 0; pass < 2; pass++) {
-    var next = s.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, function(full, ent) {
-      if (ent.charAt(0) === "#") {
-        var cp = ent.charAt(1) === "x" || ent.charAt(1) === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
-        if (!isNaN(cp) && cp > 0 && cp <= 1114111) {
-          try {
-            return String.fromCodePoint(cp);
-          } catch (e) {
-            return full;
-          }
-        }
-        return full;
-      }
-      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent) ? NAMED_ENTITIES[ent] : full;
-    });
+    var next = decodeHtmlEntities(s);
     if (next === s) break;
     s = next;
   }
@@ -1322,14 +1621,17 @@ function formatDuration(totalSeconds) {
 }
 function upgradePornhubImageUrl(url) {
   if (!url || typeof url !== "string") return "";
-  let cleanUrl = decodeHtmlEntities(url).trim().replace(/\\\//g, "/");
+  let cleanUrl = decodeHtmlEntities2(url).trim().replace(/\\\//g, "/");
   if (!cleanUrl || /^data:/i.test(cleanUrl) || /^javascript:/i.test(cleanUrl)) return "";
   if (cleanUrl.startsWith("//")) cleanUrl = "https:" + cleanUrl;
+  const qIdx = cleanUrl.indexOf("?");
+  const queryPart = qIdx !== -1 ? cleanUrl.slice(qIdx).split("#")[0] : "";
+  const hasTokenParam = /[?&](?:hdnea|token|sig|signature|expires)=/i.test(queryPart);
   const origMatch = cleanUrl.match(
     /(?:https?:\/\/[^\/]+)?(\/(?:c\d+\/)?videos\/\d+\/\d+\/\d+\/original\/[^\/?#]+\.(?:jpe?g|png|webp))/i
   );
   if (origMatch && origMatch[1]) {
-    return "https://ei.phncdn.com" + origMatch[1];
+    return "https://ei.phncdn.com" + origMatch[1] + (hasTokenParam ? queryPart : "");
   }
   if (cleanUrl.includes("pix-egi.phncdn.com") || cleanUrl.includes("ei.phncdn.com") || cleanUrl.includes("pix-fl.phncdn.com") && cleanUrl.includes("hdnea=")) {
     return cleanUrl;
@@ -1337,7 +1639,7 @@ function upgradePornhubImageUrl(url) {
   if (cleanUrl.includes("pix-cdn77.phncdn.com") && cleanUrl.includes("hdnea=")) {
     return cleanUrl.replace("pix-cdn77.phncdn.com", "pix-fl.phncdn.com");
   }
-  return cleanUrl;
+  return normalizeSafeHttpUrl(cleanUrl) || cleanUrl;
 }
 function extractViewkey(link) {
   const m = String(link || "").match(/viewkey=([a-zA-Z0-9]+)/i);
@@ -1348,9 +1650,7 @@ function canonicalPornhubLink(rawLink, baseUrl) {
   if (!s) return "";
   var vk = extractViewkey(s);
   if (vk) return baseUrl.replace(/\/+$/, "") + "/view_video.php?viewkey=" + vk;
-  if (s.startsWith("//")) return "https:" + s;
-  if (HTTP_ORIGIN_RE.test(s)) return s;
-  return baseUrl.replace(/\/+$/, "") + (s.startsWith("/") ? "" : "/") + s;
+  return normalizeSafeHttpUrl(s, baseUrl);
 }
 function dedupeByViewkey(posts) {
   var seen = {};
@@ -1376,38 +1676,35 @@ function parseApiDuration(text) {
   for (var i = 0; i < parts.length; i++) s = s * 60 + parts[i];
   return s;
 }
-function compareTitle(a, b) {
-  var ax = String(a).toLowerCase().split(/(\d+)/);
-  var bx = String(b).toLowerCase().split(/(\d+)/);
-  for (var i = 0; i < Math.max(ax.length, bx.length); i++) {
-    if (ax[i] === void 0) return -1;
-    if (bx[i] === void 0) return 1;
-    if (ax[i] === bx[i]) continue;
-    var an = Number(ax[i]);
-    var bn = Number(bx[i]);
-    if (!isNaN(an) && !isNaN(bn)) return an - bn;
-    return ax[i] < bx[i] ? -1 : 1;
-  }
-  return 0;
-}
 async function getBase(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string") {
-        var cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
-          return cleanCustom;
-        }
+      var validCustom = normalizeValidOrigin(custom);
+      if (validCustom) {
+        return { baseUrl: validCustom, hasOverride: true };
       }
     } catch (e) {
     }
   }
   var now = Date.now();
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      var learned = await kvStore.get("pornhub_learnedDomain");
+      var validLearned = normalizeValidOrigin(learned, { allowedHostRe: PORNHUB_HOST_RE });
+      if (validLearned) {
+        return { baseUrl: validLearned, hasOverride: false };
+      }
+    } catch (e) {
+    }
+  }
   if (memoryCache.data && now < memoryCache.expiresAt) {
     var cachedEntry = memoryCache.data["pornhub"];
-    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
-      return String(cachedEntry.url).trim().replace(/\/+$/, "");
+    var validMem = normalizeValidOrigin(cachedEntry && cachedEntry.url, {
+      allowedHostRe: PORNHUB_HOST_RE
+    });
+    if (validMem) {
+      return { baseUrl: validMem, hasOverride: false };
     }
   }
   if (kvStore && typeof kvStore.get === "function") {
@@ -1415,16 +1712,14 @@ async function getBase(kvStore, axios) {
       var cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         var cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
-          return String(cached.url).trim().replace(/\/+$/, "");
+        if (cached && cached.url && cached.expiresAt > now) {
+          var validCached = normalizeValidOrigin(String(cached.url), {
+            allowedHostRe: PORNHUB_HOST_RE
+          });
+          if (validCached) {
+            return { baseUrl: validCached, hasOverride: false };
+          }
         }
-      }
-    } catch (e) {
-    }
-    try {
-      var learned = await kvStore.get("pornhub_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
-        return learned.trim().replace(/\/+$/, "");
       }
     } catch (e) {
     }
@@ -1432,13 +1727,15 @@ async function getBase(kvStore, axios) {
   memoryCache.data = { pornhub: { url: DEFAULT_BASE_URL } };
   memoryCache.expiresAt = now + 3e5;
   if (axios && typeof axios.get === "function") {
-    axios.get(URLS_ENDPOINT, { timeout: 2500 }).then(function(res) {
+    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500).then(function(res) {
       if (res && res.data && typeof res.data === "object") {
         memoryCache.data = res.data;
         memoryCache.expiresAt = Date.now() + 36e5;
         var entry = res.data["pornhub"];
-        if (entry && entry.url && HTTP_ORIGIN_RE.test(String(entry.url)) && kvStore && typeof kvStore.set === "function") {
-          var cleanUrl = String(entry.url).trim().replace(/\/+$/, "");
+        var cleanUrl = normalizeValidOrigin(entry && entry.url, {
+          allowedHostRe: PORNHUB_HOST_RE
+        });
+        if (cleanUrl && kvStore && typeof kvStore.set === "function") {
           Promise.resolve(
             kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: Date.now() + 36e5 }))
           ).catch(function() {
@@ -1448,16 +1745,16 @@ async function getBase(kvStore, axios) {
     }).catch(function() {
     });
   }
-  return DEFAULT_BASE_URL;
+  return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }
 function getDistinctMirrors(baseUrl) {
-  var list = [baseUrl, DEFAULT_BASE_URL, "https://de.pornhub.com"];
+  var list = [baseUrl, DEFAULT_BASE_URL, "https://rt.pornhub.com"];
   var out = [];
   for (var i = 0; i < list.length; i++) {
-    var b = String(list[i] || "").trim().replace(/\/+$/, "");
-    if (b && HTTP_ORIGIN_RE.test(b) && out.indexOf(b) === -1) out.push(b);
+    var valid = normalizeValidOrigin(list[i], { allowedHostRe: PORNHUB_HOST_RE }) || normalizeValidOrigin(list[i]);
+    if (valid && out.indexOf(valid) === -1) out.push(valid);
   }
-  return out.slice(0, 2);
+  return out.slice(0, 3);
 }
 function isGoodThumb(url) {
   return !!(url && (url.includes("ei.phncdn.com") || url.includes("pix-egi.phncdn.com") || url.includes("pix-fl.phncdn.com") && url.includes("hdnea=")));
@@ -1492,7 +1789,9 @@ async function searchApi(query, page, opts) {
   var signal = opts.signal;
   var baseUrl = opts && opts.baseUrl || DEFAULT_BASE_URL;
   var kvStore = opts.kvStore;
-  if (signal && signal.aborted) return [];
+  var hasOverride = !!(opts && opts.hasOverride);
+  var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 0;
+  if (signal && signal.aborted) return null;
   var mirrors = getDistinctMirrors(baseUrl);
   var filterTag = opts && opts.filterTag ? String(opts.filterTag).trim() : "";
   var filter3D = !!(opts && opts.filter3D);
@@ -1508,35 +1807,37 @@ async function searchApi(query, page, opts) {
     queryPart = "ordering=mostviewed&period=weekly&page=" + Math.max(1, page || 1) + "&thumbsize=large_hd";
   }
   var winner = null;
+  var gotLegitEmpty = false;
   var activeOrigin = baseUrl;
-  for (var mi = 0; mi < mirrors.length && !winner; mi++) {
-    if (signal && signal.aborted) return [];
+  for (var mi = 0; mi < mirrors.length && winner === null && !gotLegitEmpty; mi++) {
+    if (signal && signal.aborted) return null;
     var curBase = mirrors[mi];
     var apiUrl = curBase + "/webmasters/search?" + queryPart;
     for (var attempt = 0; attempt < 2; attempt++) {
-      if (signal && signal.aborted) return [];
+      if (signal && signal.aborted) return null;
       try {
-        var res = await axios.get(apiUrl, {
-          timeout: 5500,
-          headers: Object.assign({}, commonHeaders || {}, {
-            Accept: "application/json",
-            "User-Agent": "Mozilla/5.0"
+        var res = await raceWithTimeout(
+          axios.get(apiUrl, {
+            timeout: 5e3,
+            headers: buildDesktopHeaders(commonHeaders, {
+              Accept: "application/json",
+              Referer: curBase + "/"
+            }),
+            signal,
+            maxRedirects: 5
           }),
-          signal,
-          maxRedirects: 5
-        });
-        if (res && res.request && res.request.responseURL && kvStore && typeof kvStore.set === "function") {
-          try {
-            var u = new URL(res.request.responseURL);
-            var origin = u.origin.replace(/\/+$/, "");
-            if (origin && HTTP_ORIGIN_RE.test(origin)) {
-              activeOrigin = origin;
-              if (origin !== baseUrl && !(opts && opts.hasOverride)) {
-                Promise.resolve(kvStore.set("pornhub_learnedDomain", origin)).catch(function() {
-                });
-              }
+          5e3,
+          signal
+        );
+        var finalUrl = extractFinalUrl(res, apiUrl);
+        if (finalUrl) {
+          var origin = normalizeValidOrigin(finalUrl, { allowedHostRe: PORNHUB_HOST_RE });
+          if (origin) {
+            activeOrigin = origin;
+            if (!hasOverride && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
+              await Promise.resolve(kvStore.set("pornhub_learnedDomain", origin)).catch(function() {
+              });
             }
-          } catch (e) {
           }
         }
         var data = res && res.data;
@@ -1547,7 +1848,15 @@ async function searchApi(query, page, opts) {
             break;
           }
         }
-        if (!data || typeof data !== "object" || data.code) {
+        if (!data || typeof data !== "object") {
+          break;
+        }
+        if (String(data.code) === "2001") {
+          gotLegitEmpty = true;
+          winner = [];
+          break;
+        }
+        if (data.code) {
           if (attempt === 0) {
             await new Promise(function(r) {
               setTimeout(r, 300);
@@ -1558,11 +1867,13 @@ async function searchApi(query, page, opts) {
         }
         var vids = data.videos;
         if (!Array.isArray(vids)) break;
-        if (vids.length === 0 && !query) break;
+        if (vids.length === 0) {
+          gotLegitEmpty = true;
+        }
         winner = vids;
         break;
       } catch (err) {
-        if (signal && signal.aborted) return [];
+        if (isAbortError(err, signal)) return null;
         var status = err && err.response && err.response.status;
         if (status === 404 || status === 410) break;
         if ((!status || status >= 500 || status === 429) && attempt === 0) {
@@ -1575,8 +1886,13 @@ async function searchApi(query, page, opts) {
       }
     }
   }
-  if (!winner || winner.length === 0) {
-    if (opts && typeof opts.onEmpty === "function") opts.onEmpty();
+  if (winner === null) {
+    return null;
+  }
+  if (winner.length === 0) {
+    if (gotLegitEmpty && opts && typeof opts.onEmpty === "function") {
+      opts.onEmpty();
+    }
     return [];
   }
   var posts = [];
@@ -1589,13 +1905,13 @@ async function searchApi(query, page, opts) {
     var dedupeKey = vk ? "vk:" + vk.toLowerCase() : link.toLowerCase();
     if (seen[dedupeKey]) continue;
     seen[dedupeKey] = true;
-    var title = decodeHtmlEntities(v.title || "").trim();
+    var title = decodeHtmlEntities2(v.title || "").trim();
     if (!title) continue;
     if (filter3D && !isReal3DVideo(v, title)) continue;
     if (filterCatRe && !matchesVideoCategory(v, title, filterCatRe)) continue;
     var image = pickBestThumb(v);
     var durationSec = parseApiDuration(v.duration);
-    if (durationSec > 0 && durationSec < 120) continue;
+    if (minDuration > 0 && durationSec > 0 && durationSec < minDuration) continue;
     var durationText = formatDuration(durationSec) || v.duration || void 0;
     posts.push({
       title,
@@ -1606,9 +1922,6 @@ async function searchApi(query, page, opts) {
       cornerTag: durationText
     });
   }
-  posts.sort(function(a, b) {
-    return compareTitle(a.title || "", b.title || "");
-  });
   var cdn77NeedsFix = [];
   for (var pi = 0; pi < posts.length; pi++) {
     var p = posts[pi];
@@ -1618,26 +1931,30 @@ async function searchApi(query, page, opts) {
     }
   }
   if (cdn77NeedsFix.length > 0 && !(signal && signal.aborted)) {
-    var fixBase = activeOrigin && HTTP_ORIGIN_RE.test(activeOrigin) ? activeOrigin : DEFAULT_BASE_URL;
-    var maxFix = Math.min(cdn77NeedsFix.length, 30);
-    for (var fi = 0; fi < maxFix; fi += 6) {
+    var fixBase = normalizeValidOrigin(activeOrigin, { allowedHostRe: PORNHUB_HOST_RE }) || DEFAULT_BASE_URL;
+    var maxFix = Math.min(cdn77NeedsFix.length, 12);
+    var thumbSizes = ["large_hd", "large", "medium"];
+    for (var fi = 0; fi < maxFix; fi += 2) {
       if (signal && signal.aborted) break;
-      var batch = cdn77NeedsFix.slice(fi, fi + 6);
-      var thumbSizes = ["large_hd", "large", "medium", "large_hd"];
+      var batch = cdn77NeedsFix.slice(fi, fi + 2);
       await Promise.all(
         batch.map(async function(item) {
           for (var ti = 0; ti < thumbSizes.length; ti++) {
             if (signal && signal.aborted) break;
             try {
               var fixUrl = fixBase + "/webmasters/video_by_id?id=" + encodeURIComponent(item.viewkey) + "&thumbsize=" + thumbSizes[ti];
-              var fixRes = await axios.get(fixUrl, {
-                headers: {
-                  Accept: "application/json",
-                  "User-Agent": "Mozilla/5.0"
-                },
-                signal,
-                timeout: 4e3
-              });
+              var fixRes = await raceWithTimeout(
+                axios.get(fixUrl, {
+                  headers: buildDesktopHeaders(commonHeaders, {
+                    Accept: "application/json",
+                    Referer: fixBase + "/"
+                  }),
+                  signal,
+                  timeout: 5e3
+                }),
+                5e3,
+                signal
+              );
               var fData = fixRes && fixRes.data;
               if (typeof fData === "string") {
                 try {
@@ -1655,6 +1972,7 @@ async function searchApi(query, page, opts) {
                 }
               }
             } catch (e) {
+              if (isAbortError(e, signal)) break;
               var st = e && e.response && e.response.status;
               if (st === 404 || st === 410) break;
             }
@@ -1754,7 +2072,12 @@ var PH_3D_CAT_SPECS = {
   }
 };
 function run3DSpecTerm(term, sp, apiOpts, catRe, onEmpty) {
-  var opts = Object.assign({}, apiOpts, { filter3D: true, filterCatRe: catRe || null, onEmpty: onEmpty || null });
+  var opts = Object.assign({}, apiOpts, {
+    filter3D: true,
+    minDuration: 120,
+    filterCatRe: catRe || null,
+    onEmpty: onEmpty || null
+  });
   if (term.indexOf("tag:") === 0) {
     var rest = term.slice(4);
     var colon = rest.indexOf(":");
@@ -1776,6 +2099,7 @@ async function get3DPostsForFilter(filter, page, apiOpts) {
       kvStore,
       query: "pornhub_3d_home_v2",
       page,
+      minDuration: 120,
       terms: PH_3D_HOME_TAGS.map(function(t) {
         return "tag:" + t;
       }),
@@ -1795,6 +2119,7 @@ async function get3DPostsForFilter(filter, page, apiOpts) {
     kvStore,
     query: "pornhub_3d_cat_v3_" + filter,
     page,
+    minDuration: 120,
     terms: catTerms,
     shouldStop: function() {
       return !!(signal && signal.aborted);
@@ -1810,28 +2135,19 @@ async function get3DPostsForFilter(filter, page, apiOpts) {
   });
 }
 var getPostsImpl = async function(params) {
-  if (!params) return [];
+  if (!params) return { posts: [], threeDOn: false };
   var filter = params.filter;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
-  if (!providerContext || !providerContext.axios) return [];
+  if (!providerContext || !providerContext.axios) return { posts: [], threeDOn: false };
   var axios = providerContext.axios;
-  var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
-  if (signal && signal.aborted) return [];
-  var hasOverride = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      var ov = await kvStore.get("baseUrlOverride");
-      if (ov && typeof ov === "string" && HTTP_ORIGIN_RE.test(ov.trim()) && ov.trim().replace(/\/+$/, "") !== DEFAULT_BASE_URL) {
-        hasOverride = true;
-      }
-    } catch (e) {
-    }
-  }
-  var baseUrl = await getBase(kvStore, axios);
+  if (signal && signal.aborted) return { posts: [], threeDOn: false };
+  var baseInfo = await getBase(kvStore, axios);
+  var baseUrl = baseInfo.baseUrl;
+  var hasOverride = baseInfo.hasOverride;
   var category = getCategory(filter);
   var apiOpts = {
     axios,
@@ -1839,23 +2155,33 @@ var getPostsImpl = async function(params) {
     signal,
     baseUrl,
     kvStore,
-    hasOverride
+    hasOverride,
+    minDuration: 0
   };
   if (await is3DOn(kvStore)) {
-    return await get3DPostsForFilter(filter, page, apiOpts);
+    return {
+      posts: await get3DPostsForFilter(filter, page, apiOpts) || [],
+      threeDOn: true
+    };
   }
   if (category && category.mode === "keep_existing") {
-    var famPosts = await searchApi("family", page, apiOpts);
-    return dedupeAcrossPages(kvStore, "pornhub:family", dedupeByViewkey(famPosts), page);
+    var famPosts = await searchApi("family", page, apiOpts) || [];
+    return {
+      posts: await dedupeAcrossPages(kvStore, "pornhub:family", dedupeByViewkey(famPosts), page),
+      threeDOn: false
+    };
   }
   if (category && category.mode === "random_feed") {
-    var homePosts = await searchApi("", page, apiOpts);
-    return dedupeAcrossPages(kvStore, "pornhub:homepage", dedupeByViewkey(homePosts), page);
+    var homePosts = await searchApi("", page, apiOpts) || [];
+    return {
+      posts: await dedupeAcrossPages(kvStore, "pornhub:homepage", dedupeByViewkey(homePosts), page),
+      threeDOn: false
+    };
   }
   if (category && category.mode === "multi_query") {
     var queries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
     if (queries.length === 0) {
-      return [];
+      return { posts: [], threeDOn: false };
     }
     var fetchTermPage = async function(tp) {
       var pageIndex = Math.max(0, tp - 1);
@@ -1881,62 +2207,84 @@ var getPostsImpl = async function(params) {
       );
       var merged = [];
       var maxLen = 0;
-      for (var g = 0; g < groups.length; g++) maxLen = Math.max(maxLen, groups[g].length);
+      for (var g = 0; g < groups.length; g++) {
+        var grp = groups[g] || [];
+        maxLen = Math.max(maxLen, grp.length);
+      }
       for (var i = 0; i < maxLen; i++) {
         for (var g2 = 0; g2 < groups.length; g2++) {
-          if (groups[g2][i]) merged.push(groups[g2][i]);
+          var grp2 = groups[g2];
+          if (grp2 && grp2[i]) merged.push(grp2[i]);
         }
       }
-      return dedupeByViewkey(keepLongEnough(merged));
+      return dedupeByViewkey(merged);
     };
-    return getPooledCategoryPage({
-      kvStore,
-      filter: "pornhub_v2_" + filter,
-      page,
-      fetchTermPage
-    });
+    return {
+      posts: await getPooledCategoryPage({
+        kvStore,
+        filter: "pornhub_v2_" + filter,
+        page,
+        minDuration: 0,
+        fetchTermPage
+      }),
+      threeDOn: false
+    };
   }
-  return [];
+  return { posts: [], threeDOn: false };
 };
 var getPosts = async function(params) {
   if (!params) return [];
-  var posts = await getPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(dedupeByViewkey(posts || [])));
+  var res = await getPostsImpl(params);
+  var list = dedupeByViewkey(res.posts || []);
+  return groupSeriesPosts(res.threeDOn ? keepLongEnough(list) : list);
 };
+function buildQueryFilterRe(normQuery) {
+  var hasNonAscii = /[^\u0000-\u007f]/.test(normQuery);
+  var qWords;
+  if (hasNonAscii) {
+    qWords = normQuery.replace(/[\s,.;:!?'"()\[\]{}\/\\|@#$%^&*+=<>~`_-]+/g, " ").trim().split(/\s+/).filter(function(w) {
+      return w.length >= 2;
+    });
+  } else {
+    qWords = normQuery.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(function(w) {
+      return w.length >= 2;
+    });
+  }
+  if (qWords.length === 0) return null;
+  var lookaheads = qWords.map(function(w) {
+    var esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return hasNonAscii ? "(?=.*" + esc + ")" : "(?=.*\\b" + esc + "\\b)";
+  }).join("");
+  return new RegExp(lookaheads, "i");
+}
 var getSearchPostsImpl = async function(params) {
-  if (!params) return [];
+  if (!params) return { posts: [], threeDOn: false };
   var searchQuery = params.searchQuery;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
-  if (!providerContext || !providerContext.axios) return [];
+  if (!providerContext || !providerContext.axios) return { posts: [], threeDOn: false };
   var axios = providerContext.axios;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
-  if (signal && signal.aborted) return [];
-  var baseUrl = await getBase(kvStore, axios);
+  if (signal && signal.aborted) return { posts: [], threeDOn: false };
+  var baseInfo = await getBase(kvStore, axios);
+  var baseUrl = baseInfo.baseUrl;
+  var hasOverride = baseInfo.hasOverride;
   var normQuery = String(searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
-  if (!normQuery) return [];
+  if (!normQuery) return { posts: [], threeDOn: false };
   var threeDOn = await is3DOn(kvStore);
   var apiOpts = {
     axios,
     commonHeaders,
     signal,
     baseUrl,
-    kvStore
+    kvStore,
+    hasOverride,
+    minDuration: 0
   };
   if (threeDOn) {
-    var qWords = normQuery.replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(function(w) {
-      return w.length >= 2;
-    });
-    var queryFilterRe = null;
-    if (qWords.length > 0) {
-      var lookaheads = qWords.map(function(w) {
-        var esc = w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        return "(?=.*\\b" + esc + ")";
-      }).join("");
-      queryFilterRe = new RegExp(lookaheads, "i");
-    }
+    var queryFilterRe = buildQueryFilterRe(normQuery);
     var sTerms = [
       "search:" + normQuery,
       "tag:3d:" + normQuery,
@@ -1946,42 +2294,51 @@ var getSearchPostsImpl = async function(params) {
     ];
     var deadSearchTerms = {};
     var plainSearchEmpty = false;
-    return getPooledSearchPage({
-      kvStore,
-      query: "pornhub_3d_v3:" + normQuery,
-      page,
-      terms: sTerms,
-      shouldStop: function() {
-        return plainSearchEmpty || !!(signal && signal.aborted);
-      },
-      shouldRetireTerm: function(term) {
-        return !!deadSearchTerms[term];
-      },
-      fetchTermPage: function(term, sp) {
-        return run3DSpecTerm(term, sp, apiOpts, queryFilterRe, function() {
-          deadSearchTerms[term] = true;
-          if (term === "search:" + normQuery && sp === 1) {
-            plainSearchEmpty = true;
-          }
-        });
-      }
-    });
+    return {
+      posts: await getPooledSearchPage({
+        kvStore,
+        query: "pornhub_3d_v3:" + normQuery,
+        page,
+        minDuration: 120,
+        terms: sTerms,
+        shouldStop: function() {
+          return plainSearchEmpty || !!(signal && signal.aborted);
+        },
+        shouldRetireTerm: function(term) {
+          return !!deadSearchTerms[term];
+        },
+        fetchTermPage: function(term, sp) {
+          return run3DSpecTerm(term, sp, apiOpts, queryFilterRe, function() {
+            deadSearchTerms[term] = true;
+            if (term === "search:" + normQuery && sp === 1) {
+              plainSearchEmpty = true;
+            }
+          });
+        }
+      }),
+      threeDOn: true
+    };
   }
   var fetchSitePage = function(sp) {
-    return searchApi(searchQuery, sp, apiOpts);
+    return searchApi(normQuery, sp, apiOpts);
   };
-  return getPooledSearchPage({
-    kvStore,
-    query: "pornhub_v2:" + normQuery,
-    page,
-    shouldStop: function() {
-      return !!(signal && signal.aborted);
-    },
-    fetchSitePage
-  });
+  return {
+    posts: await getPooledSearchPage({
+      kvStore,
+      query: "pornhub_v2:" + normQuery,
+      page,
+      minDuration: 0,
+      shouldStop: function() {
+        return !!(signal && signal.aborted);
+      },
+      fetchSitePage
+    }),
+    threeDOn: false
+  };
 };
 var getSearchPosts = async function(params) {
   if (!params) return [];
-  var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(dedupeByViewkey(posts || [])));
+  var res = await getSearchPostsImpl(params);
+  var list = dedupeByViewkey(res.posts || []);
+  return groupSeriesPosts(res.threeDOn ? keepLongEnough(list) : list);
 };

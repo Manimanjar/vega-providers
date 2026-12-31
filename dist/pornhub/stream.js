@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.16
+// @vega-version 2.4.17
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -25,15 +25,272 @@ __export(stream_exports, {
   getStream: () => getStream
 });
 module.exports = __toCommonJS(stream_exports);
+
+// providers/http.ts
+var DESKTOP_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var DESKTOP_SEC_CH_UA = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+var CLIENT_HINT_KEYS = /* @__PURE__ */ new Set([
+  "user-agent",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "sec-ch-ua-full-version-list"
+]);
+function stripKeysCaseInsensitive(source, blocked) {
+  const out = {};
+  if (!source || typeof source !== "object") return out;
+  for (const [key, value] of Object.entries(source)) {
+    if (value == null) continue;
+    if (blocked.has(key.toLowerCase())) continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+function buildDesktopHeaders(commonHeaders, extra) {
+  const base = stripKeysCaseInsensitive(commonHeaders, CLIENT_HINT_KEYS);
+  const out = {
+    ...base,
+    "sec-ch-ua": DESKTOP_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "User-Agent": DESKTOP_CHROME_UA
+  };
+  if (extra && typeof extra === "object") {
+    for (const [key, value] of Object.entries(extra)) {
+      if (value == null) continue;
+      if (CLIENT_HINT_KEYS.has(key.toLowerCase())) {
+        for (const existing of Object.keys(out)) {
+          if (existing.toLowerCase() === key.toLowerCase()) delete out[existing];
+        }
+      }
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+function buildMediaHeaders(opts) {
+  const out = {
+    "User-Agent": opts && opts.userAgent || DESKTOP_CHROME_UA
+  };
+  if (opts && opts.referer) out.Referer = opts.referer;
+  if (opts && opts.origin) out.Origin = opts.origin;
+  return out;
+}
+function raceWithTimeout(promise, timeoutMs, signal) {
+  if (signal && signal.aborted) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    err.code = "ERR_CANCELED";
+    return Promise.reject(err);
+  }
+  if (!timeoutMs || timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      err.code = "ERR_CANCELED";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      const err = new Error(`Request timed out after ${timeoutMs}ms`);
+      err.name = "TimeoutError";
+      err.code = "ETIMEDOUT";
+      reject(err);
+    }, timeoutMs);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        reject(err);
+      }
+    );
+  });
+}
+function isAbortError(err, signal) {
+  if (signal && signal.aborted) return true;
+  if (!err) return false;
+  return err.name === "AbortError" || err.code === "ERR_CANCELED";
+}
+function isPrivateIpv4Parts(parts) {
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateOrLocalHostname(rawHost) {
+  let host = String(rawHost || "").trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".arpa")) {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const parts = host.split(".").map((p) => Number(p));
+    if (parts.every((p) => Number.isInteger(p) && p >= 0 && p <= 255)) {
+      return isPrivateIpv4Parts(parts);
+    }
+    return true;
+  }
+  if (host.includes(":")) {
+    return host === "::" || host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb") || host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") || host.startsWith("::ffff:192.168.") || host.startsWith("::ffff:169.254.");
+  }
+  if (!host.includes(".")) return true;
+  return false;
+}
+function normalizeValidOrigin(rawUrl, opts) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  const requireHttps = opts && opts.requireHttps !== void 0 ? opts.requireHttps : true;
+  if (requireHttps ? parsed.protocol !== "https:" : parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "";
+  }
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  if (opts && opts.allowedHostRe && !opts.allowedHostRe.test(parsed.hostname.toLowerCase())) {
+    return "";
+  }
+  return parsed.origin.replace(/\/+$/, "");
+}
+function normalizeSafeHttpUrl(rawUrl, baseUrl) {
+  if (typeof rawUrl !== "string") return "";
+  let trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("//")) {
+    trimmed = "https:" + trimmed;
+  } else if (/^(?:javascript|data|mailto|tel|vbscript|blob|file|intent):/i.test(trimmed)) {
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  return parsed.href;
+}
+function extractFinalUrl(res, fallback = "") {
+  const candidates = [
+    res && res.url,
+    res && res.request && res.request.responseURL,
+    res && res.request && res.request.res && res.request.res.responseUrl
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && /^https?:\/\//i.test(c)) {
+      return c;
+    }
+  }
+  return fallback;
+}
+var NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "-",
+  mdash: "-",
+  hellip: "...",
+  lsquo: "'",
+  rsquo: "'",
+  ldquo: '"',
+  rdquo: '"'
+};
+function decodeHtmlEntities(input) {
+  if (input == null) return "";
+  const str = String(input);
+  if (str.indexOf("&") === -1) return str;
+  return str.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    if (ent[0] === "#") {
+      const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 1114111) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return full;
+        }
+      }
+      return full;
+    }
+    const mapped = NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== void 0 ? mapped : full;
+  });
+}
+function mergeCookieHeader(baseMap, extraPairs) {
+  const map = {};
+  if (baseMap && typeof baseMap === "object") {
+    for (const [k, v] of Object.entries(baseMap)) {
+      if (k && v != null) map[k] = String(v);
+    }
+  }
+  if (Array.isArray(extraPairs)) {
+    for (const pair of extraPairs) {
+      const eq = pair.indexOf("=");
+      if (eq > 0) {
+        map[pair.slice(0, eq).trim()] = pair.slice(eq + 1).trim();
+      }
+    }
+  }
+  return Object.entries(map).map(([k, v]) => `${k}=${v}`).join("; ");
+}
+
+// providers/pornhub/stream.ts
 var DEFAULT_BASE_URL = "https://www.pornhub.org";
 var BASE_CACHE_KEY = "pornhub_baseUrlCacheV1";
 var DDOS_KEYS_CACHE_KEY = "pornhub_ddosKeysV1";
-var HTTP_ORIGIN_RE = /^https?:\/\//i;
+var PORNHUB_HOST_RE = /(?:^|\.)pornhub\.(?:org|com|net)$/i;
 var RELAY_BASE = "https://vega-tv.vercel.app";
-var RELAY_ORIGIN = "https://www.pornhub.org";
-function relayUrl(url) {
-  if (!url || !HTTP_ORIGIN_RE.test(url)) return "";
-  return RELAY_BASE + "/api/proxy?referer=" + encodeURIComponent(RELAY_ORIGIN + "/") + "&origin=" + encodeURIComponent(RELAY_ORIGIN) + "&url=" + encodeURIComponent(url);
+function relayUrl(url, effectiveOrigin) {
+  if (!url || !/^https?:\/\//i.test(url)) return "";
+  const origin = effectiveOrigin || DEFAULT_BASE_URL;
+  return RELAY_BASE + "/api/proxy?referer=" + encodeURIComponent(origin + "/") + "&origin=" + encodeURIComponent(origin) + "&url=" + encodeURIComponent(url);
 }
 var memoryCache = { data: null, expiresAt: 0 };
 var ddosKeysMemory = null;
@@ -41,20 +298,31 @@ async function getBase(kvStore) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string") {
-        const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
-          return cleanCustom;
-        }
+      const validCustom = normalizeValidOrigin(custom);
+      if (validCustom) {
+        return { baseUrl: validCustom, hasOverride: true };
       }
     } catch (e) {
     }
   }
   const now = Date.now();
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      const learned = await kvStore.get("pornhub_learnedDomain");
+      const validLearned = normalizeValidOrigin(learned, { allowedHostRe: PORNHUB_HOST_RE });
+      if (validLearned) {
+        return { baseUrl: validLearned, hasOverride: false };
+      }
+    } catch (e) {
+    }
+  }
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["pornhub"];
-    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
-      return String(cachedEntry.url).trim().replace(/\/+$/, "");
+    const validMem = normalizeValidOrigin(cachedEntry && cachedEntry.url, {
+      allowedHostRe: PORNHUB_HOST_RE
+    });
+    if (validMem) {
+      return { baseUrl: validMem, hasOverride: false };
     }
   }
   if (kvStore && typeof kvStore.get === "function") {
@@ -62,30 +330,28 @@ async function getBase(kvStore) {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
-          return String(cached.url).trim().replace(/\/+$/, "");
+        if (cached && cached.url && cached.expiresAt > now) {
+          const validCached = normalizeValidOrigin(String(cached.url), {
+            allowedHostRe: PORNHUB_HOST_RE
+          });
+          if (validCached) {
+            return { baseUrl: validCached, hasOverride: false };
+          }
         }
       }
     } catch (e) {
     }
-    try {
-      const learned = await kvStore.get("pornhub_learnedDomain");
-      if (learned && typeof learned === "string" && HTTP_ORIGIN_RE.test(learned.trim())) {
-        return learned.trim().replace(/\/+$/, "");
-      }
-    } catch (e) {
-    }
   }
-  return DEFAULT_BASE_URL;
+  return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }
 function getDistinctMirrors(baseUrl) {
-  const list = [baseUrl, DEFAULT_BASE_URL, "https://de.pornhub.com"];
+  const list = [baseUrl, DEFAULT_BASE_URL, "https://rt.pornhub.com"];
   const out = [];
   for (const item of list) {
-    const b = String(item || "").trim().replace(/\/+$/, "");
-    if (b && HTTP_ORIGIN_RE.test(b) && out.indexOf(b) === -1) out.push(b);
+    const valid = normalizeValidOrigin(item, { allowedHostRe: PORNHUB_HOST_RE }) || normalizeValidOrigin(item);
+    if (valid && out.indexOf(valid) === -1) out.push(valid);
   }
-  return out.slice(0, 2);
+  return out.slice(0, 3);
 }
 function leastFactor(n) {
   if (isNaN(n) || !isFinite(n)) return NaN;
@@ -110,22 +376,37 @@ function leastFactor(n) {
 function solveDdosChallenge(html) {
   if (typeof html !== "string" || html.indexOf("leastFactor") === -1) return "";
   if (html.indexOf('document.cookie="KEY=') === -1 && html.indexOf("document.cookie='KEY=") === -1) return "";
-  const pM = html.match(/var\s+p\s*=\s*(\d+)\s*;\s*var\s+s\s*=\s*(\d+)/);
+  const pM = html.match(/var\s+p\s*=\s*(\d+)\s*;\s*var\s+s\s*=\s*(\d+)\s*;/);
   if (!pM) return "";
   let p = Number(pM[1]);
   const s = Number(pM[2]);
   if (!isFinite(p) || !isFinite(s)) return "";
   const clean = html.replace(/<!--|-->/g, " ").replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
+  const cleanPM = clean.match(/var\s+p\s*=\s*(\d+)\s*;\s*var\s+s\s*=\s*(\d+)\s*;/);
+  if (!cleanPM || cleanPM.index === void 0) return "";
+  const startPos = cleanPM.index + cleanPM[0].length;
+  let endPos = clean.length;
+  const cookieIdx = clean.indexOf("document.cookie", startPos);
+  const lfIdx = clean.indexOf("function leastFactor", startPos);
+  const varNRel = clean.slice(startPos).search(/\bvar\s+n\s*=/);
+  if (cookieIdx !== -1 && cookieIdx < endPos) endPos = cookieIdx;
+  if (lfIdx !== -1 && lfIdx < endPos) endPos = lfIdx;
+  if (varNRel !== -1 && startPos + varNRel < endPos) endPos = startPos + varNRel;
+  const mutSection = clean.slice(startPos, endPos);
   const condRe = /if\s*\(\s*\(\s*s\s*>>\s*(\d+)\s*\)\s*&\s*1\s*\)\s*p\s*(\+=|-=)\s*(\d+)(?:\s*\*\s*(\d+))?\s*;\s*else\s*p\s*(\+=|-=)\s*(\d+)(?:\s*\*\s*(\d+))?\s*;/g;
   let m;
-  while (m = condRe.exec(clean)) {
+  while (m = condRe.exec(mutSection)) {
     const shift = Number(m[1]);
     const valIf = Number(m[3]) * (m[4] ? Number(m[4]) : 1);
     const valElse = Number(m[6]) * (m[7] ? Number(m[7]) : 1);
     if (s >> shift & 1) p += m[2] === "+=" ? valIf : -valIf;
     else p += m[5] === "+=" ? valElse : -valElse;
   }
-  const rest = clean.replace(condRe, " ");
+  condRe.lastIndex = 0;
+  const rest = mutSection.replace(condRe, " ");
+  if (/\bif\s*\(/i.test(rest) || /\belse\b/i.test(rest)) {
+    return "";
+  }
   const unRe = /p\s*(\+=|-=)\s*(\d+)(?:\s*\*\s*(\d+))?\s*;/g;
   while (m = unRe.exec(rest)) {
     const val = Number(m[2]) * (m[3] ? Number(m[3]) : 1);
@@ -166,13 +447,15 @@ async function readDdosKeys(kvStore) {
   ddosKeysMemory = map;
   return map;
 }
-function saveDdosKey(kvStore, origin, key) {
+async function saveDdosKey(kvStore, origin, key) {
   if (!origin || !key) return;
   if (!ddosKeysMemory) ddosKeysMemory = {};
   ddosKeysMemory[origin] = key;
   if (kvStore && typeof kvStore.set === "function") {
     try {
-      Promise.resolve(kvStore.set(DDOS_KEYS_CACHE_KEY, JSON.stringify(ddosKeysMemory))).catch(() => {
+      await Promise.resolve(
+        kvStore.set(DDOS_KEYS_CACHE_KEY, JSON.stringify(ddosKeysMemory))
+      ).catch(() => {
       });
     } catch (e) {
     }
@@ -183,8 +466,13 @@ function extractMediaDefinitions(html) {
   const marker = '"mediaDefinitions":';
   const startIdx = html.indexOf(marker);
   if (startIdx === -1) return [];
-  const bracketStart = html.indexOf("[", startIdx);
-  if (bracketStart === -1) return [];
+  let bracketStart = startIdx + marker.length;
+  while (bracketStart < html.length && /\s/.test(html[bracketStart])) {
+    bracketStart++;
+  }
+  if (bracketStart >= html.length || html[bracketStart] !== "[") {
+    return [];
+  }
   let depth = 0;
   let inString = false;
   let escape = false;
@@ -225,35 +513,98 @@ function extractMediaDefinitions(html) {
   return [];
 }
 function normalizeQuality(rawQuality, rawHeight, fallback) {
-  const qVal = Array.isArray(rawQuality) ? rawQuality[0] : rawQuality;
-  const hNum = parseInt(String(rawHeight || ""), 10) || parseInt(String(qVal || ""), 10) || 0;
-  const qStr = qVal != null && String(qVal).trim() !== "" && !String(qVal).includes(",") ? String(qVal).replace(/p$/i, "").trim() : hNum > 0 ? String(hNum) : fallback;
+  if (Array.isArray(rawQuality)) {
+    if (rawQuality.length > 1) {
+      return { quality: "auto", height: 0 };
+    }
+    rawQuality = rawQuality[0];
+  }
+  const hNum = parseInt(String(rawHeight || ""), 10) || parseInt(String(rawQuality || ""), 10) || 0;
+  const qStr = rawQuality != null && String(rawQuality).trim() !== "" && !String(rawQuality).includes(",") ? String(rawQuality).replace(/p$/i, "").trim() : hNum > 0 ? String(hNum) : fallback;
   return { quality: qStr, height: hNum };
 }
-function cleanMediaUrl(raw) {
-  const u = String(raw || "").trim().replace(/\\\//g, "/").replace(/&amp;/g, "&");
+function cleanMediaUrl(raw, baseUrl) {
+  if (!raw) return "";
+  const u = decodeHtmlEntities(String(raw).trim().replace(/\\\//g, "/"));
   if (!u || /^javascript:/i.test(u)) return "";
-  if (u.startsWith("//")) return "https:" + u;
-  return HTTP_ORIGIN_RE.test(u) ? u : "";
+  return normalizeSafeHttpUrl(u, baseUrl);
+}
+async function buildCookieHeader(providerContext, url, cachedKey) {
+  let jarCookies = null;
+  if (providerContext && typeof providerContext.getCookies === "function") {
+    try {
+      const got = await providerContext.getCookies(url);
+      if (got && typeof got === "object") jarCookies = got;
+    } catch (e) {
+    }
+  }
+  const extras = [];
+  if (!jarCookies || !jarCookies.platform) extras.push("platform=pc");
+  if (!jarCookies || !jarCookies.bs) extras.push("bs=0");
+  if (cachedKey) extras.push(`KEY=${cachedKey}`);
+  return mergeCookieHeader(jarCookies, extras);
+}
+async function resolveGetMediaUrls(defs, effectiveOrigin, axios, commonHeaders, providerContext, cachedKey, signal) {
+  const mp4s = [];
+  const hls = [];
+  const getMediaUrls = defs.filter((d) => d && d.videoUrl && String(d.videoUrl).includes("/video/get_media")).map((d) => cleanMediaUrl(d.videoUrl, effectiveOrigin)).filter(Boolean);
+  const uniqueUrls = Array.from(new Set(getMediaUrls)).slice(0, 2);
+  for (const gmUrl of uniqueUrls) {
+    if (signal && signal.aborted) break;
+    try {
+      const cookieHeader = await buildCookieHeader(providerContext, gmUrl, cachedKey);
+      const res = await raceWithTimeout(
+        axios.get(gmUrl, {
+          headers: buildDesktopHeaders(commonHeaders, {
+            Accept: "application/json, */*",
+            Referer: `${effectiveOrigin}/`,
+            Origin: effectiveOrigin,
+            ...cookieHeader ? { Cookie: cookieHeader } : {}
+          }),
+          signal,
+          timeout: 5e3,
+          maxRedirects: 5
+        }),
+        5e3,
+        signal
+      );
+      let data = res && res.data;
+      if (typeof data === "string") {
+        try {
+          data = JSON.parse(data);
+        } catch (e) {
+          data = null;
+        }
+      }
+      const list = Array.isArray(data) ? data : data && Array.isArray(data.mediaDefinitions) ? data.mediaDefinitions : [];
+      for (const item of list) {
+        if (!item || !item.videoUrl) continue;
+        if (String(item.videoUrl).includes("/video/get_media")) continue;
+        const clean = cleanMediaUrl(item.videoUrl, effectiveOrigin);
+        if (!clean) continue;
+        const fmt = String(item.format || "").toLowerCase();
+        const q = normalizeQuality(item.quality, item.height, fmt === "hls" ? "auto" : "720");
+        if (fmt === "mp4" || /\.mp4(?:\?|$)/i.test(clean)) {
+          mp4s.push({ quality: q.quality, height: q.height, url: clean });
+        } else if (fmt === "hls" || /\.m3u8(?:\?|$)/i.test(clean)) {
+          hls.push({ quality: q.quality, height: q.height, url: clean });
+        }
+      }
+      if (mp4s.length > 0) break;
+    } catch (e) {
+      if (isAbortError(e, signal)) break;
+    }
+  }
+  return { mp4s, hls };
 }
 var getStream = async function(params) {
   const { link, signal, providerContext, isDownload } = params || {};
   const { axios, commonHeaders, kvStore } = providerContext || {};
   if (!axios || !link) return [];
   if (signal && signal.aborted) return [];
-  let hasOverride = false;
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      const ov = await kvStore.get("baseUrlOverride");
-      if (ov && typeof ov === "string" && HTTP_ORIGIN_RE.test(ov.trim()) && ov.trim().replace(/\/+$/, "") !== DEFAULT_BASE_URL) {
-        hasOverride = true;
-      }
-    } catch (e) {
-    }
-  }
-  const baseUrl = await getBase(kvStore);
+  const { baseUrl, hasOverride } = await getBase(kvStore);
   let pathPart = String(link).trim();
-  if (HTTP_ORIGIN_RE.test(pathPart) || pathPart.startsWith("//")) {
+  if (/^https?:\/\//i.test(pathPart) || pathPart.startsWith("//")) {
     try {
       const parsedUrl = new URL(pathPart.startsWith("//") ? "https:" + pathPart : pathPart);
       pathPart = parsedUrl.pathname + parsedUrl.search;
@@ -278,36 +629,33 @@ var getStream = async function(params) {
     for (; ; ) {
       if (signal && signal.aborted) return [];
       const cachedKey = ddosKeys[curOrigin];
-      const cookieHeader = (cachedKey ? `KEY=${cachedKey}; ` : "") + "platform=pc; bs=0";
+      const cookieHeader = await buildCookieHeader(providerContext, targetUrl, cachedKey);
       try {
-        const res = await axios.get(targetUrl, {
-          headers: {
-            ...commonHeaders || {},
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-            Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Sec-CH-UA": '"Chromium";v="128", "Not;A=Brand";v="24", "Google Chrome";v="128"',
-            "Sec-CH-UA-Mobile": "?0",
-            "Sec-CH-UA-Platform": '"Windows"',
-            Referer: `${curBase}/`,
-            Cookie: cookieHeader
-          },
-          signal,
-          timeout: 6e3,
-          maxRedirects: 5
-        });
+        const res = await raceWithTimeout(
+          axios.get(targetUrl, {
+            headers: buildDesktopHeaders(commonHeaders, {
+              Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+              "Accept-Language": "en-US,en;q=0.9",
+              Referer: `${curBase}/`,
+              ...cookieHeader ? { Cookie: cookieHeader } : {}
+            }),
+            signal,
+            timeout: 6e3,
+            maxRedirects: 5
+          }),
+          6e3,
+          signal
+        );
         effectiveOrigin = curBase;
-        if (res && res.request && res.request.responseURL) {
-          try {
-            const origin = originOf(res.request.responseURL);
-            if (origin && HTTP_ORIGIN_RE.test(origin)) {
-              effectiveOrigin = origin;
-              if (!hasOverride && kvStore && typeof kvStore.set === "function") {
-                Promise.resolve(kvStore.set("pornhub_learnedDomain", origin)).catch(() => {
-                });
-              }
+        const finalUrl = extractFinalUrl(res, targetUrl);
+        if (finalUrl) {
+          const validOrigin = normalizeValidOrigin(finalUrl, { allowedHostRe: PORNHUB_HOST_RE });
+          if (validOrigin) {
+            effectiveOrigin = validOrigin;
+            if (!hasOverride && kvStore && typeof kvStore.set === "function") {
+              await Promise.resolve(kvStore.set("pornhub_learnedDomain", validOrigin)).catch(() => {
+              });
             }
-          } catch (e) {
           }
         }
         const html = res && typeof res.data === "string" ? res.data : "";
@@ -319,10 +667,10 @@ var getStream = async function(params) {
           }
           if (challengeRetries < 2) {
             const responseOrigin = originOf(effectiveOrigin);
-            saveDdosKey(kvStore, responseOrigin, challengeKey);
+            await saveDdosKey(kvStore, responseOrigin, challengeKey);
             ddosKeys[responseOrigin] = challengeKey;
             if (curOrigin !== responseOrigin) {
-              saveDdosKey(kvStore, curOrigin, challengeKey);
+              await saveDdosKey(kvStore, curOrigin, challengeKey);
               ddosKeys[curOrigin] = challengeKey;
             }
             challengeRetries++;
@@ -338,7 +686,7 @@ var getStream = async function(params) {
         }
         break;
       } catch (err) {
-        if (signal && signal.aborted) return [];
+        if (isAbortError(err, signal)) return [];
         const status = err && err.response && err.response.status;
         if (status === 404 || status === 410) {
           gotNotFound = true;
@@ -355,21 +703,36 @@ var getStream = async function(params) {
     if (defs.length > 0 || gotNotFound) break;
   }
   if (defs.length === 0) return [];
-  const streamHeaders = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    Referer: `${effectiveOrigin}/`,
-    Origin: effectiveOrigin
-  };
-  const streams = [];
-  const seen = /* @__PURE__ */ new Set();
-  const hlsDefs = defs.filter((d) => d && d.format === "hls" && d.videoUrl).map((d) => {
-    const q = normalizeQuality(d.quality, d.height, "1080");
-    return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl) };
-  }).filter((v) => !!v.url).sort((a, b) => b.height - a.height);
+  const streamHeaders = buildMediaHeaders({
+    referer: `${effectiveOrigin}/`,
+    origin: effectiveOrigin
+  });
+  const hlsDefs = defs.filter((d) => d && d.format === "hls" && d.videoUrl && !String(d.videoUrl).includes("/video/get_media")).map((d) => {
+    const q = normalizeQuality(d.quality, d.height, "auto");
+    return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl, effectiveOrigin) };
+  }).filter((v) => !!v.url);
   const mp4Defs = defs.filter((d) => d && d.format === "mp4" && d.videoUrl && !String(d.videoUrl).includes("/video/get_media")).map((d) => {
     const q = normalizeQuality(d.quality, d.height, "720");
-    return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl) };
-  }).filter((v) => !!v.url).sort((a, b) => b.height - a.height);
+    return { quality: q.quality, height: q.height, url: cleanMediaUrl(d.videoUrl, effectiveOrigin) };
+  }).filter((v) => !!v.url);
+  if (isDownload || mp4Defs.length === 0) {
+    const resolved = await resolveGetMediaUrls(
+      defs,
+      effectiveOrigin,
+      axios,
+      commonHeaders,
+      providerContext,
+      ddosKeys[originOf(effectiveOrigin)],
+      signal
+    );
+    mp4Defs.push(...resolved.mp4s);
+    hlsDefs.push(...resolved.hls);
+  }
+  hlsDefs.sort((a, b) => b.height - a.height);
+  mp4Defs.sort((a, b) => b.height - a.height);
+  const streams = [];
+  const seen = /* @__PURE__ */ new Set();
+  const formatQualityLabel = (q) => q === "auto" ? "Auto" : `${q}p`;
   const pushStream = (server, url, streamType, q) => {
     if (!url || seen.has(url)) return;
     seen.add(url);
@@ -382,15 +745,17 @@ var getStream = async function(params) {
     });
   };
   if (isDownload) {
-    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
-    hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
+    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${formatQualityLabel(v.quality)}`, v.url, "mp4", v.quality));
+    hlsDefs.forEach((v) => pushStream(`HLS ${formatQualityLabel(v.quality)}`, v.url, "m3u8", v.quality));
   } else {
+    hlsDefs.forEach((v) => pushStream(`HLS ${formatQualityLabel(v.quality)}`, v.url, "m3u8", v.quality));
+    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${formatQualityLabel(v.quality)}`, v.url, "mp4", v.quality));
     hlsDefs.forEach((v) => {
-      const relayed = relayUrl(v.url);
-      if (relayed) pushStream(`HLS ${v.quality}p (Relay Fast)`, relayed, "m3u8", v.quality);
+      const relayed = relayUrl(v.url, effectiveOrigin);
+      if (relayed) {
+        pushStream(`Relay HLS ${formatQualityLabel(v.quality)} (Alt Route)`, relayed, "m3u8", v.quality);
+      }
     });
-    hlsDefs.forEach((v) => pushStream(`HLS ${v.quality}p`, v.url, "m3u8", v.quality));
-    mp4Defs.forEach((v) => pushStream(`Direct MP4 ${v.quality}p`, v.url, "mp4", v.quality));
   }
   return streams;
 };

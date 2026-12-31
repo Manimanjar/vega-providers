@@ -1,5 +1,5 @@
 // @vega-provider ddose007
-// @vega-version 1.0.8
+// @vega-version 1.0.9
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -382,42 +382,328 @@ var categories_config_default = {
   ]
 };
 
+// providers/http.ts
+var DESKTOP_CHROME_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+var DESKTOP_SEC_CH_UA = '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"';
+var CLIENT_HINT_KEYS = /* @__PURE__ */ new Set([
+  "user-agent",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "sec-ch-ua-full-version-list"
+]);
+function stripKeysCaseInsensitive(source, blocked) {
+  const out = {};
+  if (!source || typeof source !== "object") return out;
+  for (const [key, value] of Object.entries(source)) {
+    if (value == null) continue;
+    if (blocked.has(key.toLowerCase())) continue;
+    out[key] = String(value);
+  }
+  return out;
+}
+function buildDesktopHeaders(commonHeaders, extra) {
+  const base = stripKeysCaseInsensitive(commonHeaders, CLIENT_HINT_KEYS);
+  const out = {
+    ...base,
+    "sec-ch-ua": DESKTOP_SEC_CH_UA,
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "User-Agent": DESKTOP_CHROME_UA
+  };
+  if (extra && typeof extra === "object") {
+    for (const [key, value] of Object.entries(extra)) {
+      if (value == null) continue;
+      if (CLIENT_HINT_KEYS.has(key.toLowerCase())) {
+        for (const existing of Object.keys(out)) {
+          if (existing.toLowerCase() === key.toLowerCase()) delete out[existing];
+        }
+      }
+      out[key] = String(value);
+    }
+  }
+  return out;
+}
+function raceWithTimeout(promise, timeoutMs, signal) {
+  if (signal && signal.aborted) {
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    err.code = "ERR_CANCELED";
+    return Promise.reject(err);
+  }
+  if (!timeoutMs || timeoutMs <= 0) {
+    return promise;
+  }
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      err.code = "ERR_CANCELED";
+      reject(err);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      const err = new Error(`Request timed out after ${timeoutMs}ms`);
+      err.name = "TimeoutError";
+      err.code = "ETIMEDOUT";
+      reject(err);
+    }, timeoutMs);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    Promise.resolve(promise).then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        reject(err);
+      }
+    );
+  });
+}
+function isPrivateIpv4Parts(parts) {
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a >= 224) return true;
+  return false;
+}
+function isPrivateOrLocalHostname(rawHost) {
+  let host = String(rawHost || "").trim().toLowerCase();
+  if (!host) return true;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+  if (host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".home") || host.endsWith(".internal") || host.endsWith(".intranet") || host.endsWith(".arpa")) {
+    return true;
+  }
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+    const parts = host.split(".").map((p) => Number(p));
+    if (parts.every((p) => Number.isInteger(p) && p >= 0 && p <= 255)) {
+      return isPrivateIpv4Parts(parts);
+    }
+    return true;
+  }
+  if (host.includes(":")) {
+    return host === "::" || host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe8") || host.startsWith("fe9") || host.startsWith("fea") || host.startsWith("feb") || host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") || host.startsWith("::ffff:192.168.") || host.startsWith("::ffff:169.254.");
+  }
+  if (!host.includes(".")) return true;
+  return false;
+}
+function normalizeValidOrigin(rawUrl, opts) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  const requireHttps = opts && opts.requireHttps !== void 0 ? opts.requireHttps : true;
+  if (requireHttps ? parsed.protocol !== "https:" : parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "";
+  }
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  if (opts && opts.allowedHostRe && !opts.allowedHostRe.test(parsed.hostname.toLowerCase())) {
+    return "";
+  }
+  return parsed.origin.replace(/\/+$/, "");
+}
+function normalizeSafeHttpUrl(rawUrl, baseUrl) {
+  if (typeof rawUrl !== "string") return "";
+  let trimmed = rawUrl.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("//")) {
+    trimmed = "https:" + trimmed;
+  } else if (/^(?:javascript|data|mailto|tel|vbscript|blob|file|intent):/i.test(trimmed)) {
+    return "";
+  }
+  let parsed;
+  try {
+    parsed = baseUrl ? new URL(trimmed, baseUrl) : new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (parsed.username || parsed.password) return "";
+  if (isPrivateOrLocalHostname(parsed.hostname)) return "";
+  return parsed.href;
+}
+function extractFinalUrl(res, fallback = "") {
+  const candidates = [
+    res && res.url,
+    res && res.request && res.request.responseURL,
+    res && res.request && res.request.res && res.request.res.responseUrl
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && /^https?:\/\//i.test(c)) {
+      return c;
+    }
+  }
+  return fallback;
+}
+function fnv1aHex(input) {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+function safeKvKey(prefix, suffix, maxLen = 210) {
+  const cleanSuffix = String(suffix || "");
+  const full = prefix + cleanSuffix;
+  if (full.length <= maxLen) return full;
+  const hash = fnv1aHex(cleanSuffix);
+  const avail = Math.max(0, maxLen - prefix.length - 10);
+  return prefix + cleanSuffix.slice(0, avail) + "_" + hash;
+}
+var NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  ndash: "-",
+  mdash: "-",
+  hellip: "...",
+  lsquo: "'",
+  rsquo: "'",
+  ldquo: '"',
+  rdquo: '"'
+};
+function decodeHtmlEntities(input) {
+  if (input == null) return "";
+  const str = String(input);
+  if (str.indexOf("&") === -1) return str;
+  return str.replace(/&(#x[0-9a-fA-F]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
+    if (ent[0] === "#") {
+      const code = ent[1] === "x" || ent[1] === "X" ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      if (Number.isFinite(code) && code > 0 && code <= 1114111) {
+        try {
+          return String.fromCodePoint(code);
+        } catch {
+          return full;
+        }
+      }
+      return full;
+    }
+    const mapped = NAMED_ENTITIES[ent.toLowerCase()];
+    return mapped !== void 0 ? mapped : full;
+  });
+}
+
 // providers/ddose007/domain.ts
 var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://ddose007.co";
 var BASE_CACHE_KEY = "ddose007_baseUrlCacheV4";
 var LEARNED_KEY = "ddose007_learnedDomainV2";
+var CACHE_TTL_MS = 18e5;
+var FALLBACK_TTL_MS = 3e5;
+var LEARNED_TTL_MS = 864e5;
+var CANDIDATE_MIRRORS = [
+  "https://ddose007.co",
+  "https://ddose007.cc"
+];
+var ALLOWED_DDOSE_HOST_RE = /(?:^|\.)ddose007\.(?:co|cc)$/i;
 var memoryCache = { url: "", expiresAt: 0 };
-async function isHealthyMirror(axios, mirror) {
+function validateDdoseOrigin(rawUrl) {
+  const origin = normalizeValidOrigin(rawUrl, {
+    allowedHostRe: ALLOWED_DDOSE_HOST_RE,
+    requireHttps: true
+  });
+  if (!origin || origin.toLowerCase().includes("instavipclub")) return "";
+  return origin;
+}
+async function saveCache(kvStore, origin, now, ttl = CACHE_TTL_MS) {
+  if (!kvStore || typeof kvStore.set !== "function") return;
   try {
-    const res = await axios.get(mirror, {
-      timeout: 4500,
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-      },
-      maxRedirects: 3
-    });
-    if (res.status >= 200 && res.status < 400) {
+    await kvStore.set(
+      BASE_CACHE_KEY,
+      JSON.stringify({ url: origin, expiresAt: now + ttl })
+    );
+  } catch {
+  }
+  try {
+    await kvStore.set(
+      LEARNED_KEY,
+      JSON.stringify({ url: origin, expiresAt: now + LEARNED_TTL_MS })
+    );
+  } catch {
+  }
+}
+async function isHealthyMirror(axios, mirror) {
+  const validMirror = validateDdoseOrigin(mirror);
+  if (!axios || !validMirror) return false;
+  try {
+    const res = await raceWithTimeout(
+      axios.get(validMirror, {
+        headers: buildDesktopHeaders(null),
+        maxRedirects: 3
+      }),
+      4e3
+    );
+    if (res && res.status >= 200 && res.status < 400) {
       const dataStr = typeof res.data === "string" ? res.data : "";
-      if (!dataStr.includes("Just a moment...") && !dataStr.includes("cf-mitigated") && !res.headers?.["cf-mitigated"]) {
+      const finalOrigin = validateDdoseOrigin(extractFinalUrl(res, validMirror));
+      const hasMarker = dataStr.includes("video-block") || /ddose007/i.test(dataStr);
+      if (finalOrigin && hasMarker && !dataStr.includes("Just a moment...") && !dataStr.includes("cf-mitigated") && !res.headers?.["cf-mitigated"]) {
         return true;
       }
     }
-  } catch (e) {
+  } catch {
   }
   return false;
+}
+async function probeMirrors(axios, mirrors) {
+  if (!axios || !mirrors || mirrors.length === 0) return null;
+  for (const mirror of mirrors) {
+    const valid = validateDdoseOrigin(mirror);
+    if (!valid) continue;
+    const ok = await isHealthyMirror(axios, valid);
+    if (ok) return valid;
+  }
+  return null;
 }
 async function getBaseUrl(kvStore, axios) {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        const clean = custom.trim().replace(/\/+$/, "");
-        if (clean !== DEFAULT_BASE_URL && !clean.includes("ddose007.cc") && !clean.includes("instavipclub")) {
-          return clean;
-        }
+        const validOverride = validateDdoseOrigin(custom);
+        if (validOverride) return validOverride;
       }
-    } catch (e) {
+    } catch {
     }
   }
   const now = Date.now();
@@ -430,66 +716,85 @@ async function getBaseUrl(kvStore, axios) {
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
         if (cached && cached.url && cached.expiresAt > now) {
-          memoryCache.url = String(cached.url).replace(/\/+$/, "");
-          memoryCache.expiresAt = cached.expiresAt;
-          return memoryCache.url;
+          const validCached = validateDdoseOrigin(cached.url);
+          if (validCached) {
+            memoryCache.url = validCached;
+            memoryCache.expiresAt = cached.expiresAt;
+            return validCached;
+          }
         }
       }
-    } catch (e) {
+    } catch {
     }
   }
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const learned = await kvStore.get(LEARNED_KEY);
-      if (learned && typeof learned === "string" && learned.startsWith("http") && !learned.includes("instavipclub")) {
-        const cleanLearned = learned.replace(/\/+$/, "");
-        memoryCache.url = cleanLearned;
-        memoryCache.expiresAt = now + 3e5;
-        return cleanLearned;
-      }
-    } catch (e) {
-    }
-  }
-  memoryCache.url = DEFAULT_BASE_URL;
-  memoryCache.expiresAt = now + 3e5;
-  if (axios) {
-    axios.get(URLS_ENDPOINT, { timeout: 3e3 }).then(async (res) => {
-      if (res.data && res.data.ddose007 && res.data.ddose007.url) {
-        const cleanUrl = String(res.data.ddose007.url).replace(/\/+$/, "");
-        if (cleanUrl.startsWith("http") && await isHealthyMirror(axios, cleanUrl)) {
-          memoryCache.url = cleanUrl;
-          memoryCache.expiresAt = Date.now() + 18e5;
-          if (kvStore && typeof kvStore.set === "function") {
-            kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: memoryCache.expiresAt })).catch(() => {
-            });
+      const learnedRaw = await kvStore.get(LEARNED_KEY);
+      if (learnedRaw) {
+        const learned = typeof learnedRaw === "string" && learnedRaw.trim().startsWith("{") ? JSON.parse(learnedRaw) : learnedRaw;
+        if (learned && typeof learned === "object" && learned.url && learned.expiresAt > now) {
+          const validLearned = validateDdoseOrigin(learned.url);
+          if (validLearned) {
+            memoryCache.url = validLearned;
+            memoryCache.expiresAt = now + FALLBACK_TTL_MS;
+            return validLearned;
           }
         }
       }
-    }).catch(() => {
-    });
+    } catch {
+    }
+  }
+  if (axios) {
+    try {
+      const res = await raceWithTimeout(axios.get(URLS_ENDPOINT), 3e3);
+      const entry = res && res.data && res.data.ddose007;
+      if (entry) {
+        const candidates = [];
+        const primary = validateDdoseOrigin(entry.url);
+        if (primary) candidates.push(primary);
+        if (Array.isArray(entry.mirrors)) {
+          for (const m of entry.mirrors) {
+            const vm = validateDdoseOrigin(m);
+            if (vm && !candidates.includes(vm)) candidates.push(vm);
+          }
+        }
+        const healthy = await probeMirrors(
+          axios,
+          candidates.length > 0 ? candidates : CANDIDATE_MIRRORS
+        );
+        if (healthy) {
+          memoryCache.url = healthy;
+          memoryCache.expiresAt = now + CACHE_TTL_MS;
+          await saveCache(kvStore, healthy, now, CACHE_TTL_MS);
+          return healthy;
+        }
+      }
+    } catch {
+    }
+  }
+  memoryCache.url = DEFAULT_BASE_URL;
+  memoryCache.expiresAt = now + FALLBACK_TTL_MS;
+  if (kvStore && typeof kvStore.set === "function") {
+    try {
+      await kvStore.set(
+        BASE_CACHE_KEY,
+        JSON.stringify({ url: DEFAULT_BASE_URL, expiresAt: memoryCache.expiresAt })
+      );
+    } catch {
+    }
   }
   return DEFAULT_BASE_URL;
 }
 function recordRedirect(res, currentBase, kvStore) {
-  if (res && res.request && res.request.responseURL) {
-    try {
-      const u = new URL(res.request.responseURL);
-      const origin = u.origin.replace(/\/+$/, "");
-      if (origin && origin.startsWith("http") && origin !== currentBase && !origin.includes("instavipclub")) {
-        memoryCache.url = origin;
-        memoryCache.expiresAt = Date.now() + 18e5;
-        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {
-        });
-        Promise.resolve(
-          kvStore?.set(
-            BASE_CACHE_KEY,
-            JSON.stringify({ url: origin, expiresAt: Date.now() + 18e5 })
-          )
-        ).catch(() => {
-        });
-      }
-    } catch (e) {
-    }
+  const finalUrl = extractFinalUrl(res, "");
+  if (!finalUrl) return;
+  const origin = validateDdoseOrigin(finalUrl);
+  if (origin && origin !== currentBase) {
+    const now = Date.now();
+    memoryCache.url = origin;
+    memoryCache.expiresAt = now + CACHE_TTL_MS;
+    Promise.resolve(saveCache(kvStore, origin, now, CACHE_TTL_MS)).catch(() => {
+    });
   }
 }
 
@@ -514,6 +819,10 @@ async function kvSetJson(kvStore, key, value) {
   } catch (e) {
     return false;
   }
+}
+function safePageNum(value) {
+  var n = Math.floor(Number(value));
+  return Number.isFinite(n) && n >= 1 ? n : 1;
 }
 var THREE_D_KEYWORDS = [
   { kw: "3d", tier: 1 },
@@ -666,7 +975,8 @@ function buildCategoryTerms() {
 }
 var CATEGORY_TERMS = buildCategoryTerms();
 function dedupePosts(posts) {
-  var seen = {};
+  if (!Array.isArray(posts)) return [];
+  var seen = /* @__PURE__ */ Object.create(null);
   var out = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
@@ -683,35 +993,39 @@ async function dedupeAcrossPages(kvStore, key, posts, page) {
   if (!kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
     return clean;
   }
-  var pNum = Math.max(1, page || 1);
-  var storeKey = "seenPageLinksV1:" + key;
+  var pNum = safePageNum(page);
+  var storeKey = safeKvKey("seenPageLinksV1:", String(key || "").trim().toLowerCase(), 210);
   var now = Date.now();
   try {
     if (pNum === 1) {
-      var keys1 = clean.map(function(x) {
-        return normalizeLink(x.link);
-      }).filter(Boolean);
-      await kvSetJson(kvStore, storeKey, { keys: keys1.slice(-2500), ts: now });
+      if (clean.length > 0) {
+        var hashes1 = clean.map(function(x) {
+          return normalizeLink(x.link);
+        }).filter(Boolean).map(fnv1aHex);
+        await kvSetJson(kvStore, storeKey, { hashes: hashes1.slice(-5e3), ts: now });
+      }
       return clean;
     }
     var saved = await kvGetJson(kvStore, storeKey);
-    var prevKeys = saved && Array.isArray(saved.keys) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS ? saved.keys : [];
-    var seenMap = {};
-    for (var i = 0; i < prevKeys.length; i++) {
-      seenMap[prevKeys[i]] = true;
+    var prevHashes = saved && Array.isArray(saved.hashes) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS ? saved.hashes : [];
+    var seenMap = /* @__PURE__ */ Object.create(null);
+    for (var i = 0; i < prevHashes.length; i++) {
+      seenMap[prevHashes[i]] = true;
     }
     var fresh = [];
-    var newKeys = prevKeys.slice();
+    var newHashes = prevHashes.slice();
     for (var j = 0; j < clean.length; j++) {
       var item = clean[j];
       var k = normalizeLink(item.link);
-      if (!k || seenMap[k]) continue;
-      seenMap[k] = true;
-      newKeys.push(k);
+      if (!k) continue;
+      var kh = fnv1aHex(k);
+      if (seenMap[kh]) continue;
+      seenMap[kh] = true;
+      newHashes.push(kh);
       fresh.push(item);
     }
     if (fresh.length > 0) {
-      await kvSetJson(kvStore, storeKey, { keys: newKeys.slice(-2500), ts: now });
+      await kvSetJson(kvStore, storeKey, { hashes: newHashes.slice(-5e3), ts: now });
     }
     return fresh;
   } catch (e) {
@@ -719,242 +1033,18 @@ async function dedupeAcrossPages(kvStore, key, posts, page) {
   }
 }
 
-// providers/series.ts
-function normalizeBase(text) {
-  return String(text || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
-}
-function wordCount(text) {
-  var n = normalizeBase(text);
-  return n ? n.split(" ").length : 0;
-}
-function stripTrailingDuration(title) {
-  return String(title || "").replace(/\s+\d{1,2}:\d{2}\s*$/, "").replace(/\s+\d+\s*min\s*$/i, "").trim();
-}
-function isYearLike(num) {
-  return Number.isInteger(num) && num >= 1900 && num <= 2100;
-}
-function parsePartTitle(title) {
-  var clean = stripTrailingDuration(title);
-  if (!clean) return null;
-  var m;
-  m = clean.match(/^(.*?)\s*[-–—:]?\s*minus\s+(\d+(?:\.\d+)?)\s*(.*)$/i);
-  if (m && wordCount(m[1]) >= 2) {
-    var minusBase = m[1].trim().replace(/[-–—:]+$/, "").trim();
-    if (minusBase && wordCount(minusBase) >= 2) {
-      return {
-        base: minusBase,
-        baseKey: normalizeBase(minusBase),
-        partNum: null,
-        partLabel: "Minus " + m[2],
-        subtitle: (m[3] || "").trim()
-      };
-    }
-  }
-  m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
-  );
-  if (m) {
-    var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
-    var num1 = parseFloat(m[2]);
-    if (base1 && wordCount(base1) >= 2 && num1 < 1e3) {
-      return {
-        base: base1,
-        baseKey: normalizeBase(base1),
-        partNum: num1,
-        partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim()
-      };
-    }
-  }
-  m = clean.match(/^(.*?)\s*[-–—]\s*(\d+(?:\.\d+)?)\b\s*(.*)$/);
-  if (m) {
-    var base2 = m[1].trim();
-    var num2 = parseFloat(m[2]);
-    if (base2 && wordCount(base2) >= 2 && num2 < 1e3 && !isYearLike(num2)) {
-      return {
-        base: base2,
-        baseKey: normalizeBase(base2),
-        partNum: num2,
-        partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim()
-      };
-    }
-  }
-  m = clean.match(/^(.*?)\s+(\d+(?:\.\d+)?)\s*[-–—]?\s*(.*)$/);
-  if (m) {
-    var base3 = m[1].trim();
-    var num3 = parseFloat(m[2]);
-    if (base3 && wordCount(base3) >= 2 && num3 < 1e3 && !isYearLike(num3)) {
-      return {
-        base: base3,
-        baseKey: normalizeBase(base3),
-        partNum: num3,
-        partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim()
-      };
-    }
-  }
-  return null;
-}
-function naturalCompare(a, b) {
-  var ax = String(a || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
-  var bx = String(b || "").toLowerCase().match(/(\d+(?:\.\d+)?|\D+)/g) || [];
-  var len = Math.max(ax.length, bx.length);
-  for (var i = 0; i < len; i++) {
-    var x = ax[i] || "";
-    var y = bx[i] || "";
-    if (x === y) continue;
-    var nx = parseFloat(x);
-    var ny = parseFloat(y);
-    if (!isNaN(nx) && !isNaN(ny)) return nx - ny;
-    return x < y ? -1 : 1;
-  }
-  return 0;
-}
-function sortParts(parts) {
-  return parts.slice().sort(function(a, b) {
-    var an = a.partNum;
-    var bn = b.partNum;
-    if (an != null && bn != null && an !== bn) return an - bn;
-    if (an != null && bn == null) return -1;
-    if (an == null && bn != null) return 1;
-    return naturalCompare(a.title || "", b.title || "");
-  });
-}
-function groupSeriesPosts(posts) {
-  var input = Array.isArray(posts) ? posts : [];
-  if (input.length === 0) return [];
-  var groups = {};
-  var groupOrder = [];
-  var singles = [];
-  var parsedByIndex = [];
-  for (var i = 0; i < input.length; i++) {
-    var p = input[i];
-    var parsed = p && p.title ? parsePartTitle(p.title) : null;
-    parsedByIndex.push(parsed);
-    if (parsed && parsed.partNum != null) {
-      var key = parsed.baseKey;
-      if (!groups[key]) {
-        groups[key] = { base: parsed.base, baseKey: key, parts: [], firstIndex: i };
-        groupOrder.push(key);
-      }
-      groups[key].parts.push({
-        title: p.title,
-        link: p.link,
-        image: p.image,
-        tag: p.tag,
-        cornerTag: p.cornerTag,
-        _dur: p._dur || 0,
-        partNum: parsed.partNum,
-        partLabel: parsed.partLabel,
-        subtitle: parsed.subtitle,
-        index: i
-      });
-    } else {
-      singles.push({ post: p, index: i, parsed });
-    }
-  }
-  var liveGroups = {};
-  for (var g = 0; g < groupOrder.length; g++) {
-    var grp = groups[groupOrder[g]];
-    if (grp.parts.length >= 2) {
-      liveGroups[grp.baseKey] = grp;
-    } else {
-      for (var q = 0; q < grp.parts.length; q++) {
-        var solo = grp.parts[q];
-        singles.push({ post: input[solo.index], index: solo.index, parsed: parsedByIndex[solo.index] });
-      }
-    }
-  }
-  var attached = {};
-  var remainingSingles = [];
-  for (var s = 0; s < singles.length; s++) {
-    var entry = singles[s];
-    var post = entry.post;
-    var titleNorm = normalizeBase(post && post.title);
-    var joined = null;
-    var joinLabel = null;
-    if (titleNorm) {
-      for (var k in liveGroups) {
-        var lg = liveGroups[k];
-        if (titleNorm === lg.baseKey) continue;
-        if (titleNorm.indexOf(lg.baseKey + " ") === 0) {
-          var rest = titleNorm.slice(lg.baseKey.length).trim();
-          var restWords = rest ? rest.split(" ").length : 0;
-          if (restWords >= 1 && restWords <= 6) {
-            joined = lg;
-            joinLabel = entry.parsed && entry.parsed.partLabel ? entry.parsed.partLabel : rest.split(" ").map(function(w) {
-              return w.charAt(0).toUpperCase() + w.slice(1);
-            }).join(" ");
-            break;
-          }
-        }
-      }
-    }
-    if (joined) {
-      joined.parts.push({
-        title: post.title,
-        link: post.link,
-        image: post.image,
-        tag: post.tag,
-        cornerTag: post.cornerTag,
-        _dur: post._dur || 0,
-        partNum: null,
-        partLabel: joinLabel,
-        subtitle: "",
-        index: entry.index
-      });
-      attached[entry.index] = true;
-    } else {
-      remainingSingles.push(entry);
-    }
-  }
-  var out = [];
-  var emittedGroups = {};
-  var singleByIndex = {};
-  for (var r = 0; r < remainingSingles.length; r++) {
-    singleByIndex[remainingSingles[r].index] = remainingSingles[r].post;
-  }
-  for (var i2 = 0; i2 < input.length; i2++) {
-    if (singleByIndex[i2] !== void 0) {
-      out.push(singleByIndex[i2]);
-      continue;
-    }
-    if (attached[i2]) continue;
-    var parsed2 = parsedByIndex[i2];
-    if (parsed2 && parsed2.partNum != null && liveGroups[parsed2.baseKey]) {
-      var lg2 = liveGroups[parsed2.baseKey];
-      if (emittedGroups[lg2.baseKey]) continue;
-      emittedGroups[lg2.baseKey] = true;
-      var sorted = sortParts(lg2.parts);
-      var first = sorted[0];
-      var card = {
-        title: first.title,
-        link: first.link,
-        image: first.image,
-        tag: first.tag,
-        _dur: first._dur || 0,
-        cornerTag: sorted.length + " parts"
-      };
-      out.push(card);
-      continue;
-    }
-    out.push(input[i2]);
-  }
-  return out;
-}
-
 // providers/ddose007/posts.ts
-var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-function normalizeUrl(url, baseUrl) {
-  if (!url) return "";
-  if (url.startsWith("//")) return "https:" + url;
-  if (url.startsWith("http")) return url;
-  return `${baseUrl}${url.startsWith("/") ? "" : "/"}${url}`;
+function isPvtCdnUrl(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "pvtcdn.com" || host.endsWith(".pvtcdn.com");
+  } catch {
+    return false;
+  }
 }
 function wrapImageProxy(imageUrl, baseUrl) {
   if (!imageUrl) return "";
-  if (imageUrl.includes("pvtcdn.com")) {
+  if (isPvtCdnUrl(imageUrl)) {
     return `https://vega-tv.vercel.app/api/proxy?url=${encodeURIComponent(
       imageUrl
     )}&referer=${encodeURIComponent(baseUrl + "/")}`;
@@ -963,6 +1053,22 @@ function wrapImageProxy(imageUrl, baseUrl) {
 }
 function getCategoryConfig(filter) {
   return categories_config_default.categories.find((c) => c.filter === filter);
+}
+function pickImageAttr(imgEl) {
+  const candidates = [
+    imgEl.attr("data-src"),
+    imgEl.attr("data-lazy-src"),
+    imgEl.attr("src")
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string") {
+      const trimmed = c.trim();
+      if (trimmed && !trimmed.toLowerCase().startsWith("data:")) {
+        return trimmed;
+      }
+    }
+  }
+  return "";
 }
 function parseVideoBlocks($, baseUrl) {
   const posts = [];
@@ -973,28 +1079,25 @@ function parseVideoBlocks($, baseUrl) {
     const titleEl = $el.find("span.title, a.infos").first();
     const imgEl = $el.find("img.video-img, img").first();
     const durationEl = $el.find(".duration").first();
-    const viewsEl = $el.find(".views-number").first();
-    let link = linkEl.attr("href") || "";
-    if (!link || link === "#" || link.startsWith("javascript:")) return;
-    link = normalizeUrl(link, baseUrl);
+    const rawLink = linkEl.attr("href") || "";
+    if (!rawLink || rawLink === "#") return;
+    const link = normalizeSafeHttpUrl(rawLink, baseUrl);
+    if (!link) return;
     if (seen.has(link)) return;
     seen.add(link);
-    let image = imgEl.attr("data-src") || imgEl.attr("src") || imgEl.attr("data-lazy-src") || "";
-    if (image.startsWith("data:")) {
-      image = imgEl.attr("data-src") || "";
-    }
-    image = wrapImageProxy(normalizeUrl(image, baseUrl), baseUrl);
-    let title = titleEl.text().trim() || linkEl.attr("title") || imgEl.attr("alt") || "Untitled";
-    title = title.replace(/\s+/g, " ").trim();
+    const rawImage = pickImageAttr(imgEl);
+    const normalizedImage = normalizeSafeHttpUrl(rawImage, baseUrl);
+    const image = wrapImageProxy(normalizedImage, baseUrl);
+    const rawTitle = titleEl.text().trim() || linkEl.attr("title") || imgEl.attr("alt") || "Untitled";
+    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
     if (!title || title.length < 2) return;
-    const tag = durationEl.text().trim() || void 0;
-    const cornerTag = tag;
+    const rawTag = durationEl.text().trim();
+    const tag = rawTag ? decodeHtmlEntities(rawTag).trim() : void 0;
     posts.push({
       title,
       link,
       image,
-      tag,
-      cornerTag
+      tag
     });
   });
   return posts;
@@ -1019,42 +1122,44 @@ async function getPosts(filterOrOptions, pageArg, signalArg, providerContextArg)
   const axios = providerContext?.axios;
   const cheerio = providerContext?.cheerio;
   if (!axios || !cheerio) return [];
+  const curPage = Math.max(1, Math.floor(Number(page)) || 1);
   const baseUrl = await getBaseUrl(kvStore, axios);
   let targetUrl = baseUrl;
   if (!filter || filter === "homepage") {
-    targetUrl = page === 1 ? `${baseUrl}/` : `${baseUrl}/page/${page}/`;
+    targetUrl = curPage === 1 ? `${baseUrl}/` : `${baseUrl}/page/${curPage}/`;
   } else {
     const catCfg = getCategoryConfig(filter);
     if (catCfg) {
       const query = filter === "rel_other" ? "uncle" : (catCfg.title || filter).toLowerCase();
       const q = encodeURIComponent(query);
-      targetUrl = page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
+      targetUrl = curPage === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${curPage}/?s=${q}`;
     } else {
       const cleanFilter = filter.replace(/^\/+|\/+$/g, "");
-      targetUrl = page === 1 ? `${baseUrl}/${cleanFilter}/` : `${baseUrl}/${cleanFilter}/page/${page}/`;
+      targetUrl = curPage === 1 ? `${baseUrl}/${cleanFilter}/` : `${baseUrl}/${cleanFilter}/page/${curPage}/`;
     }
   }
   try {
-    const res = await axios.get(targetUrl, {
-      timeout: 9e3,
-      signal,
-      headers: {
-        ...providerContext?.commonHeaders || {},
-        "User-Agent": USER_AGENT,
-        Referer: `${baseUrl}/`,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-      }
-    });
+    const res = await raceWithTimeout(
+      axios.get(targetUrl, {
+        signal,
+        headers: buildDesktopHeaders(providerContext?.commonHeaders, {
+          Referer: `${baseUrl}/`
+        })
+      }),
+      8e3,
+      signal
+    );
     recordRedirect(res, baseUrl, kvStore);
+    if (!res || typeof res.data !== "string") return [];
     const $ = cheerio.load(res.data);
     const posts = parseVideoBlocks($, baseUrl);
     const deduped = await dedupeAcrossPages(
       kvStore,
       `ddose007:${filter || "homepage"}`,
       posts,
-      page
+      curPage
     );
-    return groupSeriesPosts(deduped || []);
+    return deduped || [];
   } catch (e) {
     return [];
   }
@@ -1078,30 +1183,34 @@ async function getSearchPosts(queryOrOptions, pageArg, signalArg, providerContex
   const kvStore = providerContext?.kvStore;
   const axios = providerContext?.axios;
   const cheerio = providerContext?.cheerio;
-  if (!axios || !cheerio || !searchQuery) return [];
+  const query = String(searchQuery || "").trim();
+  if (!axios || !cheerio || !query) return [];
+  const curPage = Math.max(1, Math.floor(Number(page)) || 1);
   const baseUrl = await getBaseUrl(kvStore, axios);
-  const q = encodeURIComponent(searchQuery);
-  const targetUrl = page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
+  const q = encodeURIComponent(query);
+  const targetUrl = curPage === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${curPage}/?s=${q}`;
   try {
-    const res = await axios.get(targetUrl, {
-      timeout: 8e3,
-      signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Referer: baseUrl,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-      }
-    });
+    const res = await raceWithTimeout(
+      axios.get(targetUrl, {
+        signal,
+        headers: buildDesktopHeaders(providerContext?.commonHeaders, {
+          Referer: `${baseUrl}/`
+        })
+      }),
+      8e3,
+      signal
+    );
     recordRedirect(res, baseUrl, kvStore);
+    if (!res || typeof res.data !== "string") return [];
     const $ = cheerio.load(res.data);
     const posts = parseVideoBlocks($, baseUrl);
     const deduped = await dedupeAcrossPages(
       kvStore,
-      `ddose007:search:${searchQuery.trim().toLowerCase()}`,
+      `ddose007:search:${query.toLowerCase()}`,
       posts,
-      page
+      curPage
     );
-    return groupSeriesPosts(deduped || []);
+    return deduped || [];
   } catch (e) {
     return [];
   }
