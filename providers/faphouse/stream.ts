@@ -46,7 +46,7 @@ function cleanUrl(raw: string): string {
   const cut = raw
     .trim()
     .split(/&quot;|&apos;|&#0*34;|&#0*39;|&#x0*22;|&#x0*27;|["'<>\\\]\s]/i)[0];
-  const decoded = decodeHtmlEntities(cut).split(/["'<>\\\]\s,]/)[0];
+  const decoded = decodeHtmlEntities(cut).split(/["'<>\\\]\s]/)[0];
   return normalizeSafeHttpUrl(decoded);
 }
 
