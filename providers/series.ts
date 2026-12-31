@@ -1,3 +1,5 @@
+import { buildDesktopHeaders, isAbortError, normalizeSafeHttpUrl, raceWithTimeout } from "./http";
+
 // Shared series / parts grouping for the video providers (XVideos +
 // Rule34Video). Parts of one video (e.g. "Family Rules 0", "Family
 // Rules 12 - New Flat", "Family Rules 8.5 Night Invasion", "Family
@@ -67,14 +69,19 @@ function r34PreviewFromLink(link, baseUrl) {
 // title ("20 min", "13:45") so it can never be read as a part number.
 function stripTrailingDuration(title) {
   return String(title || "")
-    .replace(/\s+\d{1,2}:\d{2}\s*$/, "")
-    .replace(/\s+\d+\s*min\s*$/i, "")
+    .replace(/\s+\d{1,2}:\d{2}(?::\d{2})?\s*$/, "")
+    .replace(/\s+\d+\s*(?:min|mins|hr|hrs|sec)\s*$/i, "")
     .trim();
 }
 
 function isYearLike(num) {
   return Number.isInteger(num) && num >= 1900 && num <= 2100;
 }
+
+// Suffixes that turn a trailing number into resolution/unit/ordinal/format
+// rather than a series part ("Sister 3d", "Mom 4k", "Teen 720p", "60fps",
+// "18yo", "1st", "20min", "3some").
+var NON_PART_SUFFIX_RE = /^(?:p|k|d|fps|hz|yo|y\.?o\.?|st|nd|rd|th|min|mins|sec|secs|h|hr|hrs|some|gb|mb|x|bit)\b/i;
 
 // Parse a title into { base, baseKey, partNum, partLabel, subtitle }
 // or null when it is not a numbered part. partNum is a number (an
@@ -101,14 +108,15 @@ export function parsePartTitle(title) {
     }
   }
 
-  // Explicit marker: "Part 2", "Pt. 3", "Episode 4", "Ep 1", "Ch. 5", "Volume 1", "Vol 2", "Vol. 3", "V 1", "#1".
+  // Explicit marker: "Part 2", "Pt. 3", "Episode 4", "Ep 1", "Ch. 5", "Volume 1", "Vol 2", "Vol. 3", "#1".
+  // Avoid bare single-letter "s"/"v" so "Model S 3" / "GTA V 6" aren't grouped.
   m = clean.match(
-    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
+    /^(.*?)\s*[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|episode|ep\.?|chapter|ch\.?|season|book|bk\.?)|#)\s*(\d+(?:\.\d+)?)\b\s*(.*)$/i
   );
   if (m) {
     var base1 = m[1].trim().replace(/[-–—:]+$/, "").trim();
     var num1 = parseFloat(m[2]);
-    if (base1 && wordCount(base1) >= 2 && num1 < 1000) {
+    if (base1 && wordCount(base1) >= 2 && num1 < 1000 && !isYearLike(num1)) {
       return {
         base: base1,
         baseKey: normalizeBase(base1),
@@ -124,34 +132,46 @@ export function parsePartTitle(title) {
   if (m) {
     var base2 = m[1].trim();
     var num2 = parseFloat(m[2]);
-    if (base2 && wordCount(base2) >= 2 && num2 < 1000 && !isYearLike(num2)) {
+    var rest2 = (m[3] || "").trim();
+    if (base2 && wordCount(base2) >= 2 && num2 < 1000 && !isYearLike(num2) && !NON_PART_SUFFIX_RE.test(rest2)) {
       return {
         base: base2,
         baseKey: normalizeBase(base2),
         partNum: num2,
         partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim(),
+        subtitle: rest2,
       };
     }
   }
 
   // Bare number after the base: "Family Rules 12 - New Flat",
   // "Family Rules 8.5 Night Invasion". The 2-word base rule is what
-  // keeps "Sister 2" and "Teen 18" as separate videos.
-  m = clean.match(/^(.*?)\s+(\d+(?:\.\d+)?)\s*[-–—]?\s*(.*)$/);
-  if (m) {
-    var base3 = m[1].trim();
-    var num3 = parseFloat(m[2]);
-    if (base3 && wordCount(base3) >= 2 && num3 < 1000 && !isYearLike(num3)) {
-      return {
-        base: base3,
-        baseKey: normalizeBase(base3),
-        partNum: num3,
-        partLabel: "Part " + m[2],
-        subtitle: (m[3] || "").trim(),
+  // keeps "Sister 2" and "Teen 18" as separate videos, and \b +
+  // NON_PART_SUFFIX_RE keeps "3d", "4k", "720p", "60fps", "18yo" out.
+  var bareRe = /\s+(\d+(?:\.\d+)?)(?=\s|$|[-–—:.,)!?])/g;
+  var lastValid = null;
+  var bm;
+  while ((bm = bareRe.exec(clean)) !== null) {
+    var candBase = clean.slice(0, bm.index).trim();
+    var candNum = parseFloat(bm[1]);
+    var candRest = clean.slice(bm.index + bm[0].length).replace(/^\s*[-–—]?\s*/, "").trim();
+    if (
+      candBase &&
+      wordCount(candBase) >= 2 &&
+      candNum < 1000 &&
+      !isYearLike(candNum) &&
+      !NON_PART_SUFFIX_RE.test(candRest)
+    ) {
+      lastValid = {
+        base: candBase,
+        baseKey: normalizeBase(candBase),
+        partNum: candNum,
+        partLabel: "Part " + bm[1],
+        subtitle: candRest,
       };
     }
   }
+  if (lastValid) return lastValid;
 
   return null;
 }
@@ -159,7 +179,7 @@ export function parsePartTitle(title) {
 export function isExplicitSeriesTitle(title: string): boolean {
   var clean = stripTrailingDuration(title);
   if (!clean) return false;
-  return /[-–—:]?\s*(?:\b(?:part|pt\.?|volume|vol\.?|v\.?|episode|ep\.?|chapter|ch\.?|season|s\.?|book|bk\.?)|#)\s*\d+/i.test(clean);
+  return /[-–—:]?\s*\b(?:part|pt\.?|volume|vol\.?|episode|ep\.?|chapter|ch\.?|season|book|bk\.?)\s*\d+/i.test(clean);
 }
 
 // Natural compare: "Part 2" before "Part 10", "8.5" before "11".
@@ -205,8 +225,9 @@ export function groupSeriesPosts(posts) {
   var input = Array.isArray(posts) ? posts : [];
   if (input.length === 0) return [];
 
-  // Pass 1: numbered parts, grouped by base.
-  var groups = {};
+  // Pass 1: numbered parts, grouped by base. Use null-prototype maps so
+  // titles like "constructor" never collide with Object.prototype.
+  var groups = Object.create(null);
   var groupOrder = [];
   var singles = [];
   var parsedByIndex = [];
@@ -239,7 +260,7 @@ export function groupSeriesPosts(posts) {
 
   // Keep only groups with 2+ numbered parts; the rest dissolve back
   // into singles (a lone "Part 1" with no siblings is just a video).
-  var liveGroups = {};
+  var liveGroups = Object.create(null);
   for (var g = 0; g < groupOrder.length; g++) {
     var grp = groups[groupOrder[g]];
     if (grp.parts.length >= 2) {
@@ -257,7 +278,7 @@ export function groupSeriesPosts(posts) {
   // named parts ("Completo", "Saturday", "Last time", "Minus 1").
   // "Minus N" posts were already parsed (partNum null, partLabel set)
   // and land here through their base as well.
-  var attached = {};
+  var attached = Object.create(null);
   var remainingSingles = [];
   for (var s = 0; s < singles.length; s++) {
     var entry = singles[s];
@@ -312,8 +333,8 @@ export function groupSeriesPosts(posts) {
   // Build the output in original order: a series card sits where its
   // first part sat; every other post passes through.
   var out = [];
-  var emittedGroups = {};
-  var singleByIndex = {};
+  var emittedGroups = Object.create(null);
+  var singleByIndex = Object.create(null);
   for (var r = 0; r < remainingSingles.length; r++) {
     singleByIndex[remainingSingles[r].index] = remainingSingles[r].post;
   }
@@ -364,45 +385,52 @@ export async function fetchSeriesParts(opts) {
   var baseKey = normalizeBase(baseTitle);
   if (!baseKey) return [];
 
+  var cleanBase = String(baseUrl || "").replace(/\/+$/, "");
+  if (!cleanBase || (signal && signal.aborted)) return [];
+
   var searchUrl;
   if (site === "xvideos") {
-    searchUrl = baseUrl + "/?k=" + encodeURIComponent(baseTitle) + "&p=0";
+    searchUrl = cleanBase + "/?k=" + encodeURIComponent(baseTitle) + "&p=0";
   } else if (site === "pornhub") {
     searchUrl =
-      baseUrl +
+      cleanBase +
       "/webmasters/search?search=" +
       encodeURIComponent(baseTitle) +
       "&thumbsize=large_hd";
-  } else {
+  } else if (site === "rule34video") {
     searchUrl =
-      baseUrl + "/search/" + encodeURIComponent(baseTitle.trim().replace(/\s+/g, "-")) + "/";
+      cleanBase + "/search/" + encodeURIComponent(baseTitle.trim().replace(/\s+/g, "-")) + "/";
+  } else {
+    return [];
   }
 
+  var reqHeaders = buildDesktopHeaders(commonHeaders, {
+    Referer: cleanBase + "/",
+  });
   var posts = [];
   try {
-    // One retry: this runs when the user opens a video's detail
-    // screen, and a single transient timeout would silently drop
-    // the whole parts list.
     var res = null;
     var lastErr = null;
     for (var attempt = 0; attempt < 2; attempt++) {
+      if (signal && signal.aborted) return [];
       try {
-        res = await axios.get(searchUrl, {
-          headers: Object.assign({}, commonHeaders, {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            Referer: baseUrl + "/",
+        res = await raceWithTimeout(
+          axios.get(searchUrl, {
+            headers: reqHeaders,
+            timeout: 10000,
+            signal: signal,
           }),
-          timeout: 12000,
-          signal: signal,
-        });
+          10000,
+          signal
+        );
         lastErr = null;
         break;
       } catch (e) {
+        if (isAbortError(e, signal)) return [];
         lastErr = e;
         if (attempt === 0) {
           await new Promise(function (resolve) {
-            setTimeout(resolve, 800);
+            setTimeout(resolve, 600);
           });
         }
       }
@@ -431,17 +459,17 @@ export async function fetchSeriesParts(opts) {
         });
       }
       // If page 1 filled up to 30, fetch page 2 to gather any further parts of the series
-      if (vids.length >= 30) {
+      if (vids.length >= 30 && !(signal && signal.aborted)) {
         try {
-          var res2 = await axios.get(searchUrl + "&page=2", {
-            headers: Object.assign({}, commonHeaders, {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              Referer: baseUrl + "/",
+          var res2 = await raceWithTimeout(
+            axios.get(searchUrl + "&page=2", {
+              headers: reqHeaders,
+              timeout: 8000,
+              signal: signal,
             }),
-            timeout: 10000,
-            signal: signal,
-          });
+            8000,
+            signal
+          );
           var vids2 = res2.data && Array.isArray(res2.data.videos) ? res2.data.videos : [];
           for (var vi2 = 0; vi2 < vids2.length; vi2++) {
             var v2 = vids2[vi2];
@@ -465,7 +493,8 @@ export async function fetchSeriesParts(opts) {
         } catch (e2) {}
       }
     } else {
-      var $ = cheerio.load(res.data || "");
+      if (typeof res.data !== "string" || !res.data) return [];
+      var $ = cheerio.load(res.data);
       if (site === "xvideos") {
         $(".thumb-block").each(function (_, element) {
           var $el = $(element);
@@ -479,21 +508,28 @@ export async function fetchSeriesParts(opts) {
           var rawHref = titleLink.attr("href") || $el.find(".thumb-inside a").first().attr("href") || "";
           if (!rawHref || !rawTitle || !/\/video(?:\.|\/)/i.test(rawHref)) return;
           var img = $el.find("img").first();
-          var rawImg = img.attr("data-src") || img.attr("data-srcset") || img.attr("src") || "";
-          rawImg = String(rawImg).split(",")[0].trim().split(/\s+/)[0];
-          if (rawImg.indexOf("data:") === 0 || rawImg.indexOf("lightbox-blank.gif") !== -1) rawImg = "";
-          var image = rawImg.replace(/THUMBNUM/g, "1").replace(/^\/\//, "https://");
+          var imgCandidates = [img.attr("data-src"), img.attr("data-srcset"), img.attr("src")];
+          var rawImg = "";
+          for (var ic = 0; ic < imgCandidates.length; ic++) {
+            var cand = String(imgCandidates[ic] || "").split(",")[0].trim().split(/\s+/)[0];
+            if (!cand || cand.indexOf("data:") === 0 || cand.indexOf("lightbox-blank.gif") !== -1) continue;
+            rawImg = cand;
+            break;
+          }
+          var image = rawImg ? normalizeSafeHttpUrl(rawImg.replace(/THUMBNUM/g, "1"), cleanBase) : "";
           var durText = $el.find(".duration, .video-duration").first().text().trim();
           var durSec = 0;
           var mm = durText.match(/(\d+)\s*min/i);
           var ss = durText.match(/(\d+)\s*sec/i);
-          var hh = durText.match(/(\d+)\s*h/i);
+          var hh = durText.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
           if (hh) durSec += parseInt(hh[1], 10) * 3600;
           if (mm) durSec += parseInt(mm[1], 10) * 60;
           if (ss) durSec += parseInt(ss[1], 10);
+          var absXvLink = normalizeSafeHttpUrl(rawHref, cleanBase);
+          if (!absXvLink) return;
           posts.push({
             title: rawTitle,
-            link: rawHref.startsWith("http") ? rawHref : baseUrl + (rawHref.startsWith("/") ? "" : "/") + rawHref,
+            link: absXvLink,
             image: image,
             _dur: durSec,
           });
@@ -505,7 +541,6 @@ export async function fetchSeriesParts(opts) {
           var rawHref = a.attr("href") || "";
           var rawTitle = a.attr("title") || $el.find("img.thumb").attr("alt") || "";
           if (!rawHref || !rawTitle) return;
-          // Skip non-video cards (channels, collections).
           if (rawHref.indexOf("/video/") === -1 && rawHref.indexOf("/videos/") === -1) return;
           var img = $el.find("img.thumb, img").first();
           var image =
@@ -514,29 +549,25 @@ export async function fetchSeriesParts(opts) {
             img.attr("data-src") ||
             img.attr("src") ||
             "";
-          if (image && image.indexOf("/contents/videos_screenshots/") !== -1) {
-            image = image.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg");
-          }
-          if (!image || image.indexOf("data:") === 0) {
-            var idm = String(rawHref).match(/\/video\/(\d+)/);
-            if (idm) {
-              var vid2 = parseInt(idm[1], 10);
-              var bucket2 = Math.floor(vid2 / 1000) * 1000;
-              image = baseUrl + "/contents/videos_screenshots/" + bucket2 + "/" + vid2 + "/preview.jpg";
-            }
-          }
-          if (!image || image.indexOf("data:") === 0) {
-            var absLink = rawHref.startsWith("http") ? rawHref : baseUrl + (rawHref.startsWith("/") ? "" : "/") + rawHref;
-            image = r34PreviewFromLink(absLink, baseUrl) || image;
+          if (image && image.indexOf("data:") === 0) image = "";
+          var absR34Link = normalizeSafeHttpUrl(rawHref, cleanBase);
+          if (!absR34Link) return;
+          if (!image) {
+            image = r34PreviewFromLink(absR34Link, cleanBase) || "";
+          } else {
+            image = normalizeSafeHttpUrl(image, cleanBase);
           }
           var durText = $el.find(".time").first().text().trim();
           var durSec = 0;
-          var parts = durText.split(":").map(function (x) { return parseInt(x, 10) || 0; });
-          if (parts.length === 2) durSec = parts[0] * 60 + parts[1];
-          else if (parts.length === 3) durSec = parts[0] * 3600 + parts[1] * 60 + parts[2];
+          var dm = durText.match(/(\d+):(\d{1,2}):(\d{2})/) || durText.match(/(\d+):(\d{2})/);
+          if (dm && dm.length === 4) {
+            durSec = parseInt(dm[1], 10) * 3600 + parseInt(dm[2], 10) * 60 + parseInt(dm[3], 10);
+          } else if (dm && dm.length === 3) {
+            durSec = parseInt(dm[1], 10) * 60 + parseInt(dm[2], 10);
+          }
           posts.push({
             title: rawTitle,
-            link: rawHref.startsWith("http") ? rawHref : baseUrl + (rawHref.startsWith("/") ? "" : "/") + rawHref,
+            link: absR34Link,
             image: image,
             _dur: durSec,
           });
@@ -549,14 +580,15 @@ export async function fetchSeriesParts(opts) {
 
   // Keep only true parts of this series: same parsed base, or a named
   // part starting with the base.
-  var seen = {};
+  var seen = Object.create(null);
   var kept = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
-    if (!p.link || seen[p.link]) continue;
+    var dedupeKey = String(p.link || "").replace(/\/+$/, "").toLowerCase();
+    if (!dedupeKey || seen[dedupeKey]) continue;
     var parsed = parsePartTitle(p.title);
     if (parsed && parsed.baseKey === baseKey && parsed.partNum != null) {
-      seen[p.link] = true;
+      seen[dedupeKey] = true;
       kept.push({
         title: p.title,
         link: p.link,

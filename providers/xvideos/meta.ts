@@ -1,53 +1,75 @@
 import { Info, ProviderContext } from "../types";
 import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  extractFinalUrl,
+  isAbortError,
+  normalizeSafeHttpUrl,
+  normalizeValidOrigin,
+  raceWithTimeout,
+} from "../http";
 
-const URLS_ENDPOINT =
-  "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 const DEFAULT_BASE_URL = "https://www.xvideos.com";
 const BASE_CACHE_KEY = "xvideos_baseUrlCacheV1";
+const XVIDEOS_HOST_RE = /(?:^|\.)xvideos\d*\.com$/i;
 let memoryCache = { data: null as any, expiresAt: 0 };
 
-async function getBase(kvStore: any, axios: any): Promise<string> {
+async function getBase(kvStore: any): Promise<{ baseUrl: string; hasOverride: boolean }> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
-          return cleanCustom;
-        }
+      const validCustom = normalizeValidOrigin(custom);
+      if (validCustom) {
+        return { baseUrl: validCustom, hasOverride: true };
       }
     } catch (e) {}
   }
 
   const now = Date.now();
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      const learned = await kvStore.get("xvideos_learnedDomain");
+      const validLearned = normalizeValidOrigin(learned, { allowedHostRe: XVIDEOS_HOST_RE });
+      if (validLearned) {
+        return { baseUrl: validLearned, hasOverride: false };
+      }
+    } catch (e) {}
+  }
+
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["xvideos"];
-    if (cachedEntry && cachedEntry.url) {
-      return cachedEntry.url.replace(/\/+$/, "");
+    const validMem = normalizeValidOrigin(cachedEntry && cachedEntry.url, {
+      allowedHostRe: XVIDEOS_HOST_RE,
+    });
+    if (validMem) {
+      return { baseUrl: validMem, hasOverride: false };
     }
   }
 
   if (kvStore && typeof kvStore.get === "function") {
-    try {
-      const learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {}
     try {
       const cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         const cached =
           typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
         if (cached && cached.url && cached.expiresAt > now) {
-          return String(cached.url).replace(/\/+$/, "");
+          const validCached = normalizeValidOrigin(String(cached.url), {
+            allowedHostRe: XVIDEOS_HOST_RE,
+          });
+          if (validCached) {
+            return { baseUrl: validCached, hasOverride: false };
+          }
         }
       }
     } catch (e) {}
   }
 
-  return DEFAULT_BASE_URL;
+  return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
+}
+
+function isAvifUrl(url: string): boolean {
+  return /\.avif(?:\?|$)/i.test(url);
 }
 
 function raceMirrors(
@@ -55,58 +77,80 @@ function raceMirrors(
   pathPart: string,
   axios: any,
   commonHeaders: any,
-  maxAttemptsPerMirror = 3
+  signal?: AbortSignal,
+  maxAttemptsPerMirror = 2
 ): Promise<{ html: string; workingBase: string; effectiveUrl: string } | null> {
   return new Promise((resolve) => {
     let resolved = false;
     let pending = candidateBases.length;
-    if (pending === 0) {
-      resolve(null);
+    const timers: any[] = [];
+
+    const finish = (val: { html: string; workingBase: string; effectiveUrl: string } | null) => {
+      if (resolved) return;
+      resolved = true;
+      for (const t of timers) clearTimeout(t);
+      resolve(val);
+    };
+
+    if (pending === 0 || signal?.aborted) {
+      finish(null);
       return;
     }
 
     const attemptMirror = (curBase: string, attempt: number) => {
-      if (resolved) return;
+      if (resolved || signal?.aborted) {
+        pending--;
+        if (pending === 0 && !resolved) finish(null);
+        return;
+      }
       const targetUrl = `${curBase}${pathPart}`;
-      axios
-        .get(targetUrl, {
-          headers: {
-            ...commonHeaders,
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            Referer: `${curBase}/`,
-            Accept:
-              "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          },
+      const reqHeaders = buildDesktopHeaders(commonHeaders, {
+        Referer: `${curBase}/`,
+        Accept:
+          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      });
+      raceWithTimeout(
+        axios.get(targetUrl, {
+          headers: reqHeaders,
+          signal,
           timeout: 4500,
           maxRedirects: 5,
-        })
+        }),
+        4500,
+        signal
+      )
         .then((res: any) => {
           if (resolved) return;
-          const html = typeof res.data === "string" ? res.data : "";
-          if (html.includes("html5player") || html.length > 500) {
-            resolved = true;
-            const finalUrl = res.request?.res?.responseUrl || targetUrl;
-            const hostMatch = finalUrl.match(/^https?:\/\/[^\/]+/);
-            resolve({
+          const html = res && typeof res.data === "string" ? res.data : "";
+          if (html.includes("html5player")) {
+            const finalUrl = extractFinalUrl(res, targetUrl);
+            const validOrigin = normalizeValidOrigin(finalUrl, {
+              allowedHostRe: XVIDEOS_HOST_RE,
+            });
+            finish({
               html,
-              workingBase: hostMatch ? hostMatch[0] : curBase,
-              effectiveUrl: finalUrl,
+              workingBase: validOrigin || curBase,
+              effectiveUrl: normalizeSafeHttpUrl(finalUrl, curBase) || targetUrl,
             });
             return;
           }
           pending--;
-          if (pending === 0 && !resolved) resolve(null);
+          if (pending === 0 && !resolved) finish(null);
         })
         .catch((err: any) => {
           if (resolved) return;
+          if (isAbortError(err, signal)) {
+            finish(null);
+            return;
+          }
           const status = err?.response?.status;
-          if (!status && attempt < maxAttemptsPerMirror) {
-            setTimeout(() => attemptMirror(curBase, attempt + 1), 100);
+          if (!status && attempt < maxAttemptsPerMirror && !signal?.aborted) {
+            const timer = setTimeout(() => attemptMirror(curBase, attempt + 1), 150);
+            timers.push(timer);
             return;
           }
           pending--;
-          if (pending === 0 && !resolved) resolve(null);
+          if (pending === 0 && !resolved) finish(null);
         });
     };
 
@@ -128,31 +172,36 @@ function parseDurationSeconds(text: string): number {
   return sec;
 }
 
-export const getMeta = async function ({
-  link,
-  providerContext,
-}: {
+export const getMeta = async function (params: {
   link: string;
+  signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, commonHeaders, kvStore } = providerContext;
-  const baseUrl = await getBase(kvStore, axios);
+  const { link, signal, providerContext } = params || ({} as any);
+  const { axios, cheerio, commonHeaders, kvStore } = providerContext || ({} as any);
+  if (!axios || !cheerio || !link) {
+    return { title: "XVideos Video", type: "movie", linkList: [] };
+  }
+  if (signal?.aborted) {
+    return { title: "XVideos Video", type: "movie", linkList: [] };
+  }
 
-  let pathPart = link || "";
-  if (pathPart.startsWith("http")) {
+  const { baseUrl, hasOverride } = await getBase(kvStore);
+
+  let pathPart = String(link || "").trim();
+  if (/^https?:\/\//i.test(pathPart) || pathPart.startsWith("//")) {
     try {
-      const parsedUrl = new URL(pathPart);
+      const parsedUrl = new URL(pathPart.startsWith("//") ? "https:" + pathPart : pathPart);
       pathPart = parsedUrl.pathname + parsedUrl.search;
     } catch (e) {}
   }
   if (!pathPart.startsWith("/")) {
     pathPart = "/" + pathPart;
   }
-  pathPart = pathPart.replace(/\/THUMBNUM\//gi, "/0/");
 
   const candidateBases = [
     baseUrl,
-    "https://www.xvideos.com",
+    DEFAULT_BASE_URL,
     "https://www.xvideos3.com",
     "https://www.xvideos2.com",
   ].filter((b, idx, arr) => b && arr.indexOf(b) === idx);
@@ -160,21 +209,23 @@ export const getMeta = async function ({
   let effectiveUrl = `${baseUrl}${pathPart}`;
 
   try {
-    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
-    if (!winner) {
-      // One fast retry wave if all mirrors had a transient blip
-      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders);
+    let winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal);
+    if (!winner && !signal?.aborted) {
+      winner = await raceMirrors(candidateBases, pathPart, axios, commonHeaders, signal, 1);
     }
     if (!winner) {
-      throw new Error("No HTML returned from any XVideos mirror");
+      throw new Error("No valid HTML returned from any XVideos mirror");
     }
 
     const { html, workingBase } = winner;
     effectiveUrl = winner.effectiveUrl;
-    if (kvStore && typeof kvStore.set === "function" && workingBase) {
-      try {
-        kvStore.set("xvideos_learnedDomain", workingBase);
-      } catch (e) {}
+    if (!hasOverride && kvStore && typeof kvStore.set === "function" && workingBase) {
+      const validLearned = normalizeValidOrigin(workingBase, {
+        allowedHostRe: XVIDEOS_HOST_RE,
+      });
+      if (validLearned) {
+        await Promise.resolve(kvStore.set("xvideos_learnedDomain", validLearned)).catch(() => {});
+      }
     }
 
     const $ = cheerio.load(html);
@@ -183,13 +234,14 @@ export const getMeta = async function ({
       /html5player\.setVideoTitle\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
     const title =
-      (playerTitleMatch ? playerTitleMatch[1] : null) ||
-      $("h2.page-title, .page-title, title")
-        .first()
-        .text()
-        .replace(/- XVIDEOS\.COM/i, "")
-        .trim() ||
-      "Video";
+      decodeHtmlEntities(
+        (playerTitleMatch ? playerTitleMatch[1] : null) ||
+          $("h2.page-title, .page-title, title")
+            .first()
+            .text()
+            .replace(/- XVIDEOS\.COM/i, "")
+            .trim()
+      ).trim() || "Video";
 
     // Prefer JPG thumbnails over .avif (React Native Android <Image> handles JPG reliably)
     const playerThumbMatch = html.match(
@@ -198,13 +250,23 @@ export const getMeta = async function ({
     const playerThumb169Match = html.match(
       /html5player\.setThumbUrl169\s*\(\s*['"]([^'"]+)['"]\s*\)/i
     );
-    const ogImage = $('meta[property="og:image"]').attr("content") || "";
-    const thumb169 = playerThumb169Match ? playerThumb169Match[1] : "";
-    const thumbStd = playerThumbMatch ? playerThumbMatch[1] : "";
+    const ogImage = normalizeSafeHttpUrl(
+      decodeHtmlEntities($('meta[property="og:image"]').attr("content") || ""),
+      workingBase
+    );
+    const thumb169 = normalizeSafeHttpUrl(
+      decodeHtmlEntities(playerThumb169Match ? playerThumb169Match[1] : ""),
+      workingBase
+    );
+    const thumbStd = normalizeSafeHttpUrl(
+      decodeHtmlEntities(playerThumbMatch ? playerThumbMatch[1] : ""),
+      workingBase
+    );
 
     const image =
-      (thumb169 && !thumb169.endsWith(".avif") ? thumb169 : "") ||
-      (ogImage && !ogImage.endsWith(".avif") ? ogImage : "") ||
+      (thumb169 && !isAvifUrl(thumb169) ? thumb169 : "") ||
+      (ogImage && !isAvifUrl(ogImage) ? ogImage : "") ||
+      (thumbStd && !isAvifUrl(thumbStd) ? thumbStd : "") ||
       thumbStd ||
       thumb169 ||
       ogImage ||
@@ -212,7 +274,7 @@ export const getMeta = async function ({
 
     const tags: string[] = [];
     $('.video-tags-list a[href^="/tags/"]').each((_: any, el: any) => {
-      const tagText = $(el).text().trim();
+      const tagText = decodeHtmlEntities($(el).text()).trim();
       if (tagText && tagText !== "Edit tags" && !tags.includes(tagText)) {
         tags.push(tagText);
       }
@@ -222,14 +284,16 @@ export const getMeta = async function ({
     $(
       '.video-tags-list a[href^="/models/"], .video-tags-list a[href^="/amateurs/"]'
     ).each((_: any, el: any) => {
-      const name = $(el)
-        .clone()
-        .find(".count, .user-subscribe")
-        .remove()
-        .end()
-        .text()
-        .trim()
-        .replace(/\s*\d+[kM]?$/, "");
+      const name = decodeHtmlEntities(
+        $(el)
+          .clone()
+          .find(".count, .user-subscribe")
+          .remove()
+          .end()
+          .text()
+          .trim()
+          .replace(/\s*\d+[kM]?$/, "")
+      ).trim();
       if (name && !cast.includes(name)) {
         cast.push(name);
       }
@@ -258,27 +322,37 @@ export const getMeta = async function ({
     const synopsis = synopsisParts.join(" ");
 
     const parsed = parsePartTitle(title);
-    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title)) {
+    if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title) && !signal?.aborted) {
       let seriesParts: any[] = [];
+      let seriesTimer: any = null;
       try {
         seriesParts = await Promise.race([
           fetchSeriesParts({
-            axios: axios,
-            cheerio: cheerio,
+            axios,
+            cheerio,
             baseUrl: workingBase,
             site: "xvideos",
             baseTitle: parsed.base,
-            commonHeaders: commonHeaders,
+            commonHeaders,
+            signal,
           }),
-          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
+          new Promise<any[]>((resolve) => {
+            seriesTimer = setTimeout(() => resolve([]), 1500);
+          }),
         ]);
       } catch (e) {
         seriesParts = [];
+      } finally {
+        if (seriesTimer) clearTimeout(seriesTimer);
       }
       if (seriesParts.length >= 2) {
-        const firstImage = (seriesParts[0] && seriesParts[0].image) || image;
+        const cleanBaseTitle = decodeHtmlEntities(parsed.base || title).trim();
+        const firstImage = normalizeSafeHttpUrl(
+          (seriesParts[0] && seriesParts[0].image) || image,
+          workingBase
+        ) || image;
         const seriesSynopsisParts = [
-          parsed.base + " — " + seriesParts.length + " parts • " + quality + ".",
+          cleanBaseTitle + " — " + seriesParts.length + " parts • " + quality + ".",
         ];
         if (cast.length > 0) {
           seriesSynopsisParts.push("Starring " + cast.join(", ") + ".");
@@ -287,23 +361,25 @@ export const getMeta = async function ({
           seriesSynopsisParts.push("Tags: " + tags.join(", ") + ".");
         }
         return {
-          title: parsed.base,
+          title: cleanBaseTitle,
           synopsis: seriesSynopsisParts.join(" "),
           image: firstImage,
           poster: firstImage,
           imdbId: "",
           type: "series",
-          tags: tags,
-          cast: cast,
+          tags,
+          cast,
           rating: ratingStr,
           duration: durationSec || 600,
           webUrl: effectiveUrl,
           linkList: [
             {
               title: "Parts",
-              directLinks: seriesParts.map(function (p) {
-                return { title: p.title, link: p.link, type: "movie" };
-              }),
+              directLinks: seriesParts.map((p) => ({
+                title: decodeHtmlEntities(p.title || "Part").trim(),
+                link: normalizeSafeHttpUrl(p.link || "", workingBase) || p.link,
+                type: "movie",
+              })),
             },
           ],
         };
@@ -317,8 +393,8 @@ export const getMeta = async function ({
       poster: image,
       imdbId: "",
       type: "movie",
-      tags: tags,
-      cast: cast,
+      tags,
+      cast,
       rating: ratingStr,
       duration: durationSec || 600,
       webUrl: effectiveUrl,
@@ -328,7 +404,7 @@ export const getMeta = async function ({
           quality,
           directLinks: [
             {
-              title: title,
+              title,
               link: effectiveUrl,
               type: "movie",
             },

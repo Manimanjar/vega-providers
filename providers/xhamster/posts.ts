@@ -1,5 +1,14 @@
 import { Post, ProviderContext } from "../types";
-import { getBaseUrl, recordRedirect, rewriteToBase } from "./domain";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  extractFinalUrl,
+  isAbortError,
+  normalizeSafeHttpUrl,
+  raceWithTimeout,
+  safeKvKey,
+} from "../http";
+import { getBaseUrl, isSameOrigin, recordRedirect, rewriteToBase } from "./domain";
 import config from "../categories.config.json";
 import {
   dedupeAcrossPages,
@@ -9,21 +18,15 @@ import {
   keepLongEnough,
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
-import { groupSeriesPosts } from "../series";
 
 "use strict";
 
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-
 // XHamster serves a random JS shell page (~55 KB, no video data) instead of
-// the full SSR page on some requests, and shell pages can arrive in bursts.
-// Retry a few times to land a full page.
-const MAX_LIST_ATTEMPTS = 5;
+// the full SSR page on some requests. Retry up to 3 attempts with timeout guards.
+const MAX_LIST_ATTEMPTS = 3;
+const LIST_TIMEOUT_MS = 8000;
 // Videos shorter than 2 minutes are excluded (app-wide rule).
 const MIN_DURATION_SECONDS = 120;
-// Cap the cross-page seen set so the kvStore value stays small.
-const MAX_SEEN_ENTRIES = 800;
 
 function normalizeCookie(raw: any): string {
   return String(raw || "")
@@ -32,15 +35,50 @@ function normalizeCookie(raw: any): string {
     .trim();
 }
 
+function normalizeSearchQuery(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
 function getConfigCategory(filter: string) {
   return config.categories.find((c) => c.filter === filter);
 }
 
 function formatDuration(totalSeconds: number): string {
   if (!totalSeconds || totalSeconds <= 0) return "";
-  const m = Math.floor(totalSeconds / 60);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
   const s = Math.floor(totalSeconds % 60);
+  if (h > 0) {
+    return `${h}:${m < 10 ? "0" : ""}${m}:${s < 10 ? "0" : ""}${s}`;
+  }
   return `${m}:${s < 10 ? "0" : ""}${s}`;
+}
+
+function isNonRetryableStatus(err: any): boolean {
+  const status = err && err.response && err.response.status;
+  return status === 403 || status === 404 || status === 429;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal && signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 async function getCookieHeader(kvStore: any): Promise<string> {
@@ -48,13 +86,9 @@ async function getCookieHeader(kvStore: any): Promise<string> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       sessionCookie = normalizeCookie(await kvStore.get("sessionCookie"));
-    } catch (e) {}
+    } catch {}
   }
   return sessionCookie;
-}
-
-async function getOnly3D(kvStore: any): Promise<boolean> {
-  return is3DOn(kvStore);
 }
 
 /**
@@ -82,7 +116,7 @@ function parseInitials(html: string): any | null {
         if (depth === 0) {
           try {
             return JSON.parse(html.slice(start, i + 1));
-          } catch (e) {
+          } catch {
             return null;
           }
         }
@@ -95,14 +129,16 @@ function parseInitials(html: string): any | null {
 function isHtmlLoggedIn(html: string): boolean {
   const userStart = html.indexOf('"user":{"modelName":"userModel"');
   if (userStart < 0) return false;
-  const window = html.slice(userStart, userStart + 900);
-  const idMatch = window.match(/"id"\s*:\s*(\d+)/);
+  const windowSlice = html.slice(userStart, userStart + 900);
+  const idMatch = windowSlice.match(/"id"\s*:\s*(\d+)/);
   const id = idMatch ? Number(idMatch[1]) : 0;
-  const isRetired = /"retired"\s*:\s*true/i.test(window);
-  const isGuest = /"isGuest"\s*:\s*true/i.test(window);
-  const nameMatch = window.match(/"name"\s*:\s*"([^"]+)"/);
+  const isRetired = /"retired"\s*:\s*true/i.test(windowSlice);
+  const isGuest = /"isGuest"\s*:\s*true/i.test(windowSlice);
+  const nameMatch = windowSlice.match(/"name"\s*:\s*"([^"]+)"/);
   const username = nameMatch ? nameMatch[1].trim() : "";
-  return Boolean(id > 0 && !isRetired && !isGuest && username && !/^guest$/i.test(username));
+  return Boolean(
+    id > 0 && !isRetired && !isGuest && username && !/^guest$/i.test(username)
+  );
 }
 
 function collectVideoEntries(initials: any, skipAdditional = false): any[] {
@@ -152,7 +188,9 @@ function parseVideoEntries(
     const duration =
       typeof v.duration === "number" ? v.duration : parseInt(v.duration, 10) || 0;
     if (duration > 0 && duration < MIN_DURATION_SECONDS) continue;
-    const title = String(v.title || "").replace(/\s+/g, " ").trim();
+    const title = decodeHtmlEntities(String(v.title || ""))
+      .replace(/\s+/g, " ")
+      .trim();
     let link = String(v.pageURL || "").trim();
     if (!title || !link) continue;
     if (!link.startsWith("http")) {
@@ -161,7 +199,8 @@ function parseVideoEntries(
     link = rewriteToBase(link, baseUrl);
     if (seen.has(link)) continue;
     seen.add(link);
-    const image = String(v.imageURL || v.thumbURL || "").trim() || "";
+    const rawImage = String(v.imageURL || v.thumbURL || "").trim();
+    const image = normalizeSafeHttpUrl(rawImage);
     if (!image) continue;
     const durationText = formatDuration(duration);
     posts.push({
@@ -176,94 +215,185 @@ function parseVideoEntries(
   return posts;
 }
 
-async function loadSeen(kvStore: any, key: string): Promise<string[]> {
-  if (!kvStore || typeof kvStore.get !== "function") return [];
-  try {
-    const raw = await kvStore.get(key);
-    if (!raw) return [];
-    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === "string") : [];
-  } catch (e) {
-    return [];
-  }
-}
-
-async function saveSeen(kvStore: any, key: string, list: string[]): Promise<void> {
-  if (!kvStore || typeof kvStore.set !== "function") return;
-  try {
-    const trimmed = list.slice(-MAX_SEEN_ENTRIES);
-    await kvStore.set(key, JSON.stringify(trimmed));
-  } catch (e) {}
-}
-
 async function fetchListingPage(
   axios: any,
+  commonHeaders: Record<string, string> | undefined,
   requestUrl: string,
   baseUrl: string,
   cookieHeader: string,
-  signal: any,
+  signal: AbortSignal | undefined,
   kvStore: any,
   requireLoggedIn = false
-): Promise<Post[]> {
+): Promise<Post[] | null> {
+  if (signal && signal.aborted) return null;
+  const sameOrigin = isSameOrigin(requestUrl, baseUrl);
+  const headers = buildDesktopHeaders(commonHeaders, {
+    Accept:
+      "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    Referer: `${baseUrl}/`,
+    ...(sameOrigin && cookieHeader ? { Cookie: cookieHeader } : {}),
+  });
+
+  let sawRealPage = false;
   let lastPosts: Post[] = [];
   for (let attempt = 1; attempt <= MAX_LIST_ATTEMPTS; attempt++) {
+    if (signal && signal.aborted) return null;
     try {
-      const res = await axios.get(requestUrl, {
-        headers: {
-          "User-Agent": DEFAULT_USER_AGENT,
-          Accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          Referer: `${baseUrl}/`,
-          ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-        },
-        signal,
-        timeout: 15000,
-        maxRedirects: 3,
-      });
-      if (res.request && res.request.responseURL) {
-        await recordRedirect(kvStore, requestUrl, res.request.responseURL);
+      const res = await raceWithTimeout<any>(
+        axios.get(requestUrl, {
+          headers,
+          signal,
+          timeout: LIST_TIMEOUT_MS,
+          maxRedirects: 3,
+        }),
+        LIST_TIMEOUT_MS,
+        signal
+      );
+      const finalUrl = extractFinalUrl(res, requestUrl);
+      if (finalUrl) {
+        await recordRedirect(kvStore, requestUrl, finalUrl);
       }
-      const html = res.data || "";
-      if (requireLoggedIn && (html.includes("window.initials") || html.length > 80000) && !isHtmlLoggedIn(html)) {
+      const html = res && typeof res.data === "string" ? res.data : "";
+      if (
+        requireLoggedIn &&
+        (html.includes("window.initials") || html.length > 80000) &&
+        !isHtmlLoggedIn(html)
+      ) {
         return [];
+      }
+      if (html && html.includes("window.initials")) {
+        sawRealPage = true;
       }
       const posts = parseVideoEntries(html, baseUrl, requireLoggedIn);
       if (posts.length > 0) return posts;
       lastPosts = posts;
-    } catch (e) {
-      // Shell page / transient failure — retry below.
+      if (sawRealPage) return lastPosts;
+    } catch (err) {
+      if (isAbortError(err, signal) || isNonRetryableStatus(err)) {
+        return null;
+      }
     }
     if (attempt < MAX_LIST_ATTEMPTS) {
-      await new Promise((r) => setTimeout(r, 600 * attempt));
+      if (signal && signal.aborted) return null;
+      await abortableSleep(500 * attempt, signal);
     }
   }
-  return lastPosts;
+  return sawRealPage ? lastPosts : null;
 }
 
 async function fetchSearchTerm(
   axios: any,
+  commonHeaders: Record<string, string> | undefined,
   baseUrl: string,
   cookieHeader: string,
-  signal: any,
+  signal: AbortSignal | undefined,
   kvStore: any,
   term: string,
   page: number
-): Promise<Post[]> {
+): Promise<Post[] | null> {
   const p = Math.max(1, page || 1);
   const q = encodeURIComponent(term).replace(/%20/g, "+");
   const requestUrl = `${baseUrl}/search/${q}${p > 1 ? `?page=${p}` : ""}`;
-  return fetchListingPage(axios, requestUrl, baseUrl, cookieHeader, signal, kvStore);
+  return fetchListingPage(
+    axios,
+    commonHeaders,
+    requestUrl,
+    baseUrl,
+    cookieHeader,
+    signal,
+    kvStore
+  );
 }
 
 function filterToPath(filter: string): string {
   const f = (filter || "").trim();
   if (!f || f === "homepage" || f === "trending") return "/";
   if (f.startsWith("genre:") || f.startsWith("tag:")) {
-    const slug = f.split(":")[1] || "";
-    return slug ? `/categories/${slug}` : "/";
+    const colonIdx = f.indexOf(":");
+    const slug = colonIdx >= 0 ? f.slice(colonIdx + 1).trim() : "";
+    return slug ? `/categories/${encodeURIComponent(slug)}` : "/";
   }
   if (f.startsWith("/")) return f;
-  return `/categories/${f}`;
+  return `/categories/${encodeURIComponent(f)}`;
+}
+
+function buildDistinctQueries(configCat: any): string[] {
+  const queries = Array.isArray(configCat?.xvideosQueries)
+    ? configCat.xvideosQueries
+    : [];
+  const distinctQueries: string[] = [];
+  const seenTerms = new Set<string>();
+  for (const q of queries) {
+    const clean = String(q || "")
+      .replace(/\+/g, " ")
+      .trim()
+      .toLowerCase();
+    if (clean && !seenTerms.has(clean)) {
+      seenTerms.add(clean);
+      distinctQueries.push(clean);
+    }
+  }
+  return distinctQueries;
+}
+
+async function fetchMultiQueryCategoryPage(
+  axios: any,
+  commonHeaders: Record<string, string> | undefined,
+  baseUrl: string,
+  cookieHeader: string,
+  signal: AbortSignal | undefined,
+  kvStore: any,
+  filter: string,
+  distinctQueries: string[],
+  page: number
+): Promise<Post[]> {
+  if (distinctQueries.length === 0) return [];
+  const fetchTermPage = async (tp: number) => {
+    if (signal && signal.aborted) return [];
+    const pageIndex = Math.max(0, tp - 1);
+    const batchSize = 2;
+    const numBatches = Math.max(1, Math.ceil(distinctQueries.length / batchSize));
+    const batchIdx = pageIndex % numBatches;
+    const sitePage = Math.floor(pageIndex / numBatches) + 1;
+    const startIdx = batchIdx * batchSize;
+    // Do NOT wrap around on short final batches (avoids duplicating first queries).
+    const selected = distinctQueries.slice(startIdx, startIdx + batchSize);
+    if (selected.length === 0) return [];
+
+    const groups = await Promise.all(
+      selected.map(async (term) => {
+        const res = await fetchSearchTerm(
+          axios,
+          commonHeaders,
+          baseUrl,
+          cookieHeader,
+          signal,
+          kvStore,
+          term,
+          sitePage
+        );
+        return res || [];
+      })
+    );
+
+    const merged: Post[] = [];
+    let maxLen = 0;
+    for (const g of groups) maxLen = Math.max(maxLen, g.length);
+    for (let i = 0; i < maxLen; i++) {
+      for (const g of groups) {
+        if (g[i]) merged.push(g[i]);
+      }
+    }
+    return merged;
+  };
+
+  return getPooledCategoryPage({
+    kvStore,
+    filter: safeKvKey("xhamster_", filter, 160),
+    page,
+    minDuration: 0,
+    fetchTermPage,
+  });
 }
 
 const getPostsImpl = async function ({
@@ -278,13 +408,15 @@ const getPostsImpl = async function ({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   if (!providerContext || !providerContext.axios) return [];
-  const { axios, kvStore } = providerContext;
+  if (signal && signal.aborted) return [];
+  const { axios, kvStore, commonHeaders } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
   const cookieHeader = await getCookieHeader(kvStore);
-  const only3D = await getOnly3D(kvStore);
+  const only3D = await is3DOn(kvStore);
+  const shouldStop = () => !!(signal && signal.aborted);
 
-  let path = filterToPath(filter);
+  const path = filterToPath(filter);
   const isSubscriptions = path === "/my/subscriptions";
 
   if (isSubscriptions) {
@@ -293,43 +425,70 @@ const getPostsImpl = async function ({
       p > 1
         ? `${baseUrl}${path}${path.endsWith("/") ? "" : "/"}${p}`
         : `${baseUrl}${path}`;
-    const posts = await fetchListingPage(
-      axios,
-      requestUrl,
-      baseUrl,
-      cookieHeader,
-      signal,
+    const posts =
+      (await fetchListingPage(
+        axios,
+        commonHeaders,
+        requestUrl,
+        baseUrl,
+        cookieHeader,
+        signal,
+        kvStore,
+        true
+      )) || [];
+    return dedupeAcrossPages(
       kvStore,
-      true
+      safeKvKey("xhamsterSeen:", path, 160),
+      posts,
+      p
     );
-    return dedupeAcrossPages(kvStore, `xhamsterSeen:${path}`, posts, p);
   }
 
   const configCat = getConfigCategory(filter);
 
-  // "3D content only" toggle: uses full THREE_D_KEYWORD_STRINGS for homepage/best/3d,
-  // and "<term> 3d" + "<term> animation" for relation and category filters.
+  // "3D content only" toggle: covers homepage, /best, /newest, /most-viewed, 3d,
+  // and all relation/category filters.
   if (only3D) {
     if (
       path === "/" ||
       path === "/best" ||
       path.startsWith("/best/") ||
+      path === "/newest" ||
+      path.startsWith("/newest/") ||
+      path === "/most-viewed" ||
+      path.startsWith("/most-viewed/") ||
       path === "/categories/3d"
     ) {
       return getPooledSearchPage({
         kvStore,
         query: "xhamster_3d_home",
         page: p,
+        minDuration: 120,
+        maxFetchesPerCall: 4,
+        shouldStop,
         terms: THREE_D_KEYWORD_STRINGS,
         fetchTermPage: (term: string, sp: number) =>
-          fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, term, sp),
+          fetchSearchTerm(
+            axios,
+            commonHeaders,
+            baseUrl,
+            cookieHeader,
+            signal,
+            kvStore,
+            term,
+            sp
+          ),
       });
     }
 
-    if (configCat && Array.isArray(configCat.xvideosQueries) && configCat.xvideosQueries.length > 0) {
+    if (
+      configCat &&
+      Array.isArray(configCat.xvideosQueries) &&
+      configCat.xvideosQueries.length > 0
+    ) {
       const catTerms: string[] = [];
       for (const q of configCat.xvideosQueries) {
-        const clean = String(q || "").replace(/\+/g, " ").trim();
+        const clean = normalizeSearchQuery(String(q || "").replace(/\+/g, " "));
         if (clean) {
           catTerms.push(`${clean} 3d`);
           catTerms.push(`${clean} animation`);
@@ -337,99 +496,114 @@ const getPostsImpl = async function ({
       }
       return getPooledSearchPage({
         kvStore,
-        query: `xhamster_3d_cat_${filter}`,
+        query: safeKvKey("xhamster_3d_cat_", normalizeSearchQuery(filter), 160),
         page: p,
+        minDuration: 120,
+        maxFetchesPerCall: 4,
+        shouldStop,
         terms: catTerms,
         fetchTermPage: (term: string, sp: number) =>
-          fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, term, sp),
+          fetchSearchTerm(
+            axios,
+            commonHeaders,
+            baseUrl,
+            cookieHeader,
+            signal,
+            kvStore,
+            term,
+            sp
+          ),
       });
     }
 
     if (path.startsWith("/categories/")) {
-      const slug = path.replace("/categories/", "").replace(/\/+$/, "").replace(/-/g, " ");
-      const catTerms = slug ? [`${slug} 3d`, `${slug} animation`] : THREE_D_KEYWORD_STRINGS;
+      const slug = decodeURIComponent(path.replace("/categories/", ""))
+        .replace(/\/+$/, "")
+        .replace(/-/g, " ")
+        .trim()
+        .toLowerCase();
+      const catTerms = slug
+        ? [`${slug} 3d`, `${slug} animation`]
+        : THREE_D_KEYWORD_STRINGS;
       return getPooledSearchPage({
         kvStore,
-        query: `xhamster_3d_slug_${slug || "all"}`,
+        query: safeKvKey("xhamster_3d_slug_", slug || "all", 160),
         page: p,
+        minDuration: 120,
+        maxFetchesPerCall: 4,
+        shouldStop,
         terms: catTerms,
         fetchTermPage: (term: string, sp: number) =>
-          fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, term, sp),
+          fetchSearchTerm(
+            axios,
+            commonHeaders,
+            baseUrl,
+            cookieHeader,
+            signal,
+            kvStore,
+            term,
+            sp
+          ),
       });
     }
   }
 
-  // Normal mode (3D toggle OFF): blood-relation multi-query categories
-  if (configCat && configCat.mode === "keep_existing") {
-    const famPosts = await fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, "family", p);
-    return dedupeAcrossPages(kvStore, "xhamsterSeen:family", famPosts, p);
-  }
-
-  if (configCat && configCat.mode === "multi_query") {
-    const queries = Array.isArray(configCat.xvideosQueries) ? configCat.xvideosQueries : [];
-    if (queries.length === 0) return [];
-
-    const distinctQueries: string[] = [];
-    const seenTerms = new Set<string>();
-    for (const q of queries) {
-      const clean = String(q || "").replace(/\+/g, " ").trim().toLowerCase();
-      if (clean && !seenTerms.has(clean)) {
-        seenTerms.add(clean);
-        distinctQueries.push(clean);
-      }
-    }
-
-    const fetchTermPage = async (tp: number) => {
-      if (distinctQueries.length === 0) return [];
-      const pageIndex = Math.max(0, tp - 1);
-      const batchSize = 3;
-      const numBatches = Math.max(1, Math.ceil(distinctQueries.length / batchSize));
-      const batchIdx = pageIndex % numBatches;
-      const sitePage = Math.floor(pageIndex / numBatches) + 1;
-      const startIdx = batchIdx * batchSize;
-      let selected = distinctQueries.slice(startIdx, startIdx + batchSize);
-      if (selected.length < batchSize && distinctQueries.length > selected.length) {
-        selected = selected.concat(distinctQueries.slice(0, batchSize - selected.length));
-      }
-
-      const groups = await Promise.all(
-        selected.map((term) =>
-          fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, term, sitePage)
-        )
+  // Normal mode (3D toggle OFF): keep_existing & multi_query include all configCat.xvideosQueries
+  if (
+    configCat &&
+    (configCat.mode === "keep_existing" || configCat.mode === "multi_query")
+  ) {
+    const distinctQueries = buildDistinctQueries(configCat);
+    if (distinctQueries.length > 0) {
+      return fetchMultiQueryCategoryPage(
+        axios,
+        commonHeaders,
+        baseUrl,
+        cookieHeader,
+        signal,
+        kvStore,
+        filter,
+        distinctQueries,
+        p
       );
-
-      const merged: Post[] = [];
-      let maxLen = 0;
-      for (const g of groups) maxLen = Math.max(maxLen, g.length);
-      for (let i = 0; i < maxLen; i++) {
-        for (const g of groups) {
-          if (g[i]) merged.push(g[i]);
-        }
-      }
-      return merged;
-    };
-
-    return getPooledCategoryPage({
-      kvStore,
-      filter: `xhamster_${filter}`,
-      page: p,
-      fetchTermPage,
-    });
+    }
+    if (configCat.mode === "keep_existing") {
+      const famPosts =
+        (await fetchSearchTerm(
+          axios,
+          commonHeaders,
+          baseUrl,
+          cookieHeader,
+          signal,
+          kvStore,
+          "family",
+          p
+        )) || [];
+      return dedupeAcrossPages(kvStore, "xhamsterSeen:family", famPosts, p);
+    }
+    return [];
   }
 
   const requestUrl =
     p > 1
       ? `${baseUrl}${path}${path.endsWith("/") ? "" : "/"}${p}`
       : `${baseUrl}${path === "/" ? "" : path}`;
-  const posts = await fetchListingPage(
-    axios,
-    requestUrl,
-    baseUrl,
-    cookieHeader,
-    signal,
-    kvStore
+  const posts =
+    (await fetchListingPage(
+      axios,
+      commonHeaders,
+      requestUrl,
+      baseUrl,
+      cookieHeader,
+      signal,
+      kvStore
+    )) || [];
+  return dedupeAcrossPages(
+    kvStore,
+    safeKvKey("xhamsterSeen:", path, 160),
+    posts,
+    p
   );
-  return dedupeAcrossPages(kvStore, `xhamsterSeen:${path}`, posts, p);
 };
 
 export const getPosts = async function (params: {
@@ -439,7 +613,8 @@ export const getPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+  // Do NOT groupSeriesPosts — xhamster/meta.ts does not expand series parts.
+  return keepLongEnough(posts || []);
 };
 
 const getSearchPostsImpl = async function ({
@@ -454,33 +629,62 @@ const getSearchPostsImpl = async function ({
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   if (!providerContext || !providerContext.axios) return [];
-  const { axios, kvStore } = providerContext;
+  if (signal && signal.aborted) return [];
+  const { axios, kvStore, commonHeaders } = providerContext;
   const baseUrl = await getBaseUrl(kvStore, axios);
   const p = Math.max(1, page || 1);
   const cookieHeader = await getCookieHeader(kvStore);
 
   const query = (searchQuery || "").trim();
-  if (!query) return [];
+  const normalizedQuery = normalizeSearchQuery(query);
+  if (!normalizedQuery) return [];
 
-  const only3D = await getOnly3D(kvStore);
+  const only3D = await is3DOn(kvStore);
+  const shouldStop = () => !!(signal && signal.aborted);
+
   if (only3D) {
-    const terms = THREE_D_KEYWORD_STRINGS.map((kw: string) => `${query} ${kw}`);
+    const terms = THREE_D_KEYWORD_STRINGS.map(
+      (kw: string) => `${normalizedQuery} ${kw}`
+    );
     return getPooledSearchPage({
       kvStore,
-      query: `xhamster_3d:${query}`,
+      query: safeKvKey("xhamster_3d:", normalizedQuery, 160),
       page: p,
+      minDuration: 120,
+      maxFetchesPerCall: 4,
+      shouldStop,
       terms,
       fetchTermPage: (term: string, sp: number) =>
-        fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, term, sp),
+        fetchSearchTerm(
+          axios,
+          commonHeaders,
+          baseUrl,
+          cookieHeader,
+          signal,
+          kvStore,
+          term,
+          sp
+        ),
     });
   }
 
   return getPooledSearchPage({
     kvStore,
-    query: `xhamster:${query}`,
+    query: safeKvKey("xhamster:", normalizedQuery, 160),
     page: p,
+    minDuration: 0,
+    shouldStop,
     fetchSitePage: (sp: number) =>
-      fetchSearchTerm(axios, baseUrl, cookieHeader, signal, kvStore, query, sp),
+      fetchSearchTerm(
+        axios,
+        commonHeaders,
+        baseUrl,
+        cookieHeader,
+        signal,
+        kvStore,
+        query,
+        sp
+      ),
   });
 };
 
@@ -491,7 +695,6 @@ export const getSearchPosts = async function (params: {
   providerContext: ProviderContext;
 }): Promise<Post[]> {
   const posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+  // Do NOT groupSeriesPosts — xhamster/meta.ts does not expand series parts.
+  return keepLongEnough(posts || []);
 };
-
-// Uses shared dedupeAcrossPages from ../threeD (normalized links + 1h TTL).

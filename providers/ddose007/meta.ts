@@ -1,10 +1,22 @@
 import { Info, ProviderContext } from "../types";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  normalizeSafeHttpUrl,
+  raceWithTimeout,
+} from "../http";
 import { getBaseUrl, recordRedirect } from "./domain";
 
 "use strict";
 
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+function isPvtCdnUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "pvtcdn.com" || host.endsWith(".pvtcdn.com");
+  } catch {
+    return false;
+  }
+}
 
 export async function getMeta(
   linkOrOptions: any,
@@ -33,51 +45,65 @@ export async function getMeta(
 
   if (!axios || !cheerio || !link) {
     return {
-      title: "Unknown",
+      title: "Video",
       type: "movie",
       linkList: [],
     };
   }
 
   const baseUrl = await getBaseUrl(kvStore, axios);
+  const safeLink = normalizeSafeHttpUrl(link, baseUrl);
+  if (!safeLink) {
+    return {
+      title: "Video",
+      type: "movie",
+      linkList: [],
+    };
+  }
 
   try {
-    const res = await axios.get(link, {
-      timeout: 8000,
-      signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Referer: baseUrl,
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-      },
-    });
+    const res = await raceWithTimeout(
+      axios.get(safeLink, {
+        signal,
+        headers: buildDesktopHeaders(providerContext?.commonHeaders, {
+          Referer: `${baseUrl}/`,
+        }),
+      }),
+      8000,
+      signal
+    );
 
     recordRedirect(res, baseUrl, kvStore);
 
+    if (!res || typeof res.data !== "string") {
+      return { title: "Video", type: "movie", linkList: [] };
+    }
     const $ = cheerio.load(res.data);
 
-    let title =
+    const rawTitle =
       $('meta[itemprop="name"]').attr("content") ||
       $('meta[property="og:title"]').attr("content") ||
       $(".video-title h1").first().text().trim() ||
       $("h1").first().text().trim() ||
-      $("title").text().replace(/\s*\|\s*DDose007.*$/i, "").trim();
+      $("title").text().replace(/\s*\|\s*DDose007.*$/i, "").trim() ||
+      "Video";
 
-    title = title.replace(/\s+/g, " ").trim();
+    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim() || "Video";
 
-    const synopsis =
+    const rawSynopsis =
       $('meta[itemprop="description"]').attr("content") ||
       $('meta[property="og:description"]').attr("content") ||
       $(".video-details, .entry-content").first().text().trim() ||
       "";
+    const synopsis = decodeHtmlEntities(rawSynopsis).replace(/\s+/g, " ").trim();
 
-    let image =
+    const rawImage =
       $('meta[itemprop="thumbnailUrl"]').attr("content") ||
       $('meta[property="og:image"]').attr("content") ||
       $(".video-player img").first().attr("src") ||
       "";
-    if (image && image.includes("pvtcdn.com")) {
+    let image = normalizeSafeHttpUrl(rawImage, baseUrl);
+    if (image && isPvtCdnUrl(image)) {
       image = `https://vega-tv.vercel.app/api/proxy?url=${encodeURIComponent(
         image
       )}&referer=${encodeURIComponent(baseUrl + "/")}`;
@@ -85,7 +111,9 @@ export async function getMeta(
 
     const tags: string[] = [];
     $('.video-cat-tag a, a[rel="tag"]').each((_: any, el: any) => {
-      const t = $(el).clone().children().remove().end().text().trim();
+      const t = decodeHtmlEntities(
+        $(el).clone().children().remove().end().text().trim()
+      ).trim();
       if (t && !tags.includes(t)) tags.push(t);
     });
 
@@ -103,7 +131,7 @@ export async function getMeta(
           directLinks: [
             {
               title,
-              link,
+              link: safeLink,
               type: "movie",
             },
           ],
@@ -116,18 +144,7 @@ export async function getMeta(
     return {
       title: "Video",
       type: "movie",
-      linkList: [
-        {
-          title: "Stream Video",
-          directLinks: [
-            {
-              title: "Watch",
-              link,
-              type: "movie",
-            },
-          ],
-        },
-      ],
+      linkList: [],
     };
   }
 }

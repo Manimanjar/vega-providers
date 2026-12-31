@@ -1,4 +1,10 @@
 import { Info, LinkListGroup, DirectLink, ProviderContext } from "../types";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  normalizeSafeHttpUrl,
+  raceWithTimeout,
+} from "../http";
 import { getBaseUrl, recordRedirect } from "./domain";
 import { upgradeImageUrl } from "./posts";
 
@@ -7,47 +13,95 @@ import { upgradeImageUrl } from "./posts";
 function parseDurationSeconds(text: string): number {
   if (!text) return 0;
   let totalMinutes = 0;
-  const hoursMatch = text.match(/(\d+)\s*(?:h|hr|hours?)/i);
-  const minsMatch = text.match(/(\d+)\s*(?:m|min|minutes?)/i);
+  const hoursMatch = text.match(/\b(\d+)\s*(?:h|hr|hrs|hours?)\b/i);
+  const minsMatch = text.match(/\b(\d+)\s*(?:m|min|mins|minutes?)\b/i);
   if (hoursMatch) totalMinutes += parseInt(hoursMatch[1], 10) * 60;
   if (minsMatch) totalMinutes += parseInt(minsMatch[1], 10);
   return totalMinutes > 0 ? totalMinutes * 60 : 0;
+}
+
+function isLinkmakeHost(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "linkmake.in" || host.endsWith(".linkmake.in");
+  } catch {
+    return false;
+  }
+}
+
+function normalizeFilesdlDriveUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.hostname.toLowerCase().includes("filesdl") && parsed.pathname.includes("/drive/")) {
+      parsed.pathname = parsed.pathname.replace("/drive/", "/cloud/");
+      return parsed.href;
+    }
+  } catch {}
+  return rawUrl;
+}
+
+function isExcludedLink(href: string, title: string): boolean {
+  const lowHref = href.toLowerCase();
+  const lowTitle = title.toLowerCase();
+  return (
+    lowHref.includes("/tg/") ||
+    lowHref.includes("t.me/") ||
+    lowHref.includes("t.me?") ||
+    lowTitle.includes("telegram")
+  );
+}
+
+async function mapInBatches<T, R>(
+  items: T[],
+  batchSize: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += batchSize) {
+    const batch = items.slice(i, i + batchSize);
+    const batchRes = await Promise.all(batch.map((item) => fn(item)));
+    results.push(...batchRes);
+  }
+  return results;
 }
 
 async function parseLinkmakePage(
   linkmakeUrl: string,
   axios: any,
   cheerio: any,
+  commonHeaders: Record<string, string> | undefined,
   isSeries: boolean,
   referer?: string,
   signal?: AbortSignal
 ): Promise<LinkListGroup[]> {
   try {
-    const res = await axios.get(linkmakeUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Referer: referer || "https://linkmake.in/",
-      },
-      signal,
-      timeout: 10000,
-    });
+    const res = await raceWithTimeout(
+      axios.get(linkmakeUrl, {
+        headers: buildDesktopHeaders(commonHeaders, {
+          Referer: referer || "https://linkmake.in/",
+        }),
+        signal,
+      }),
+      8000,
+      signal
+    );
 
-    const html = res.data || "";
+    if (!res || typeof res.data !== "string") return [];
+    const html = res.data;
     const $ = cheerio.load(html);
     const groups: LinkListGroup[] = [];
+    const linkType = isSeries ? "series" : "movie";
 
     // Check if there are episode markers in the HTML
     // e.g. 🔰~~×××( Episode -01)×××~~🔰
     const hasEpisodes = /Episode\s*[-–]?\s*\d+/i.test(html);
 
     if (hasEpisodes) {
-      // Split by episode segments
       const centerDiv = $("center > div").first();
       const containerHtml = centerDiv.length > 0 ? centerDiv.html() || "" : html;
 
-      // Match segments like: (Episode -01) ... until next (Episode -02)
-      const epRegex = /(?:🔰\s*~*×*\s*\(?\s*)?(Episode\s*[-–]?\s*\d+)(?:\s*\)?\s*~*×*\s*🔰)?([\s\S]*?)(?=(?:🔰\s*~*×*\s*\(?\s*)?Episode\s*[-–]?\s*\d+|$)/gi;
+      const epRegex =
+        /(?:🔰\s*~*×*\s*\(?\s*)?(Episode\s*[-–]?\s*\d+)(?:\s*\)?\s*~*×*\s*🔰)?([\s\S]*?)(?=(?:🔰\s*~*×*\s*\(?\s*)?Episode\s*[-–]?\s*\d+|$)/gi;
       let match: RegExpExecArray | null;
 
       while ((match = epRegex.exec(containerHtml)) !== null) {
@@ -55,28 +109,25 @@ async function parseLinkmakePage(
         const epHtml = match[2];
         const $ep = cheerio.load(`<div>${epHtml}</div>`);
         const epDirectLinks: DirectLink[] = [];
+        const seenEpLinks = new Set<string>();
 
         $ep(".dlink a, a[href*='filesdl'], a[href*='linkmake']").each((_: any, a: any) => {
-          let href = $ep(a).attr("href");
-          let title = $ep(a).text().trim() || "Watch";
-          if (
-            href &&
-            href.startsWith("http") &&
-            !href.includes("/Tg/") &&
-            !href.includes("t.me") &&
-            !title.toLowerCase().includes("telegram") &&
-            href !== linkmakeUrl
-          ) {
-            if (href.includes("filesdl") && href.includes("/drive/")) {
-              href = href.replace("/drive/", "/cloud/");
-            }
-            title = title.replace(/^download\s+/i, "");
-            epDirectLinks.push({
-              title,
-              link: href,
-              type: "movie",
-            });
-          }
+          const rawHref = $ep(a).attr("href");
+          let href = normalizeSafeHttpUrl(rawHref, linkmakeUrl);
+          if (!href || href === linkmakeUrl) return;
+          let title = decodeHtmlEntities($ep(a).text().trim() || "Watch").replace(/\s+/g, " ").trim();
+          if (isExcludedLink(href, title)) return;
+
+          href = normalizeFilesdlDriveUrl(href);
+          if (seenEpLinks.has(href)) return;
+          seenEpLinks.add(href);
+
+          title = title.replace(/^download\s+/i, "") || "Watch";
+          epDirectLinks.push({
+            title,
+            link: href,
+            type: linkType,
+          });
         });
 
         if (epDirectLinks.length > 0) {
@@ -91,27 +142,25 @@ async function parseLinkmakePage(
     // If no episode groups found or it's a regular movie
     if (groups.length === 0) {
       const directLinks: DirectLink[] = [];
+      const seenLinks = new Set<string>();
+
       $(".dlink a, a[href*='filesdl'], a[href*='linkmake']").each((_: any, a: any) => {
-        let href = $(a).attr("href");
-        let title = $(a).text().trim() || "Watch";
-        if (
-          href &&
-          href.startsWith("http") &&
-          !href.includes("/Tg/") &&
-          !href.includes("t.me") &&
-          !title.toLowerCase().includes("telegram") &&
-          href !== linkmakeUrl
-        ) {
-          if (href.includes("filesdl") && href.includes("/drive/")) {
-            href = href.replace("/drive/", "/cloud/");
-          }
-          title = title.replace(/^download\s+/i, "");
-          directLinks.push({
-            title,
-            link: href,
-            type: "movie",
-          });
-        }
+        const rawHref = $(a).attr("href");
+        let href = normalizeSafeHttpUrl(rawHref, linkmakeUrl);
+        if (!href || href === linkmakeUrl) return;
+        let title = decodeHtmlEntities($(a).text().trim() || "Watch").replace(/\s+/g, " ").trim();
+        if (isExcludedLink(href, title)) return;
+
+        href = normalizeFilesdlDriveUrl(href);
+        if (seenLinks.has(href)) return;
+        seenLinks.add(href);
+
+        title = title.replace(/^download\s+/i, "") || "Watch";
+        directLinks.push({
+          title,
+          link: href,
+          type: linkType,
+        });
       });
 
       if (directLinks.length > 0) {
@@ -143,50 +192,55 @@ export const getMeta = async function ({
     return { title: "Movie", type: "movie", linkList: [] };
   }
   const baseUrl = await getBaseUrl(kvStore, axios);
-  const movieUrl = link.startsWith("http")
-    ? link
-    : `${baseUrl}${link.startsWith("/") ? "" : "/"}${link}`;
+  const movieUrl = normalizeSafeHttpUrl(link, baseUrl);
+  if (!movieUrl) {
+    return { title: "Movie", type: "movie", linkList: [] };
+  }
 
   try {
-    const res = await axios.get(movieUrl, {
-      headers: {
-        ...commonHeaders,
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        Referer: `${baseUrl}/`,
-      },
-      signal,
-      timeout: 12000,
-    });
+    const res = await raceWithTimeout(
+      axios.get(movieUrl, {
+        headers: buildDesktopHeaders(commonHeaders, {
+          Referer: `${baseUrl}/`,
+        }),
+        signal,
+      }),
+      8000,
+      signal
+    );
 
     recordRedirect(res, baseUrl, kvStore);
 
-    const html = res.data || "";
-    const $ = cheerio.load(html);
+    if (!res || typeof res.data !== "string") {
+      return { title: "Movie", type: "movie", linkList: [] };
+    }
+    const $ = cheerio.load(res.data);
 
-    const title =
+    const rawTitle =
       $("h2").first().text().trim() ||
       $(".movie-info .fname:contains('Name') span").text().trim() ||
       $("title").text().replace(/»\s*FilmyFly.*/i, "").trim() ||
       "Movie";
+    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim() || "Movie";
 
-    let rawImage =
+    const rawImage =
       $('meta[property="og:image"]').attr("content") ||
       $(".movie-cover").attr("src") ||
       "";
-    let image = upgradeImageUrl(rawImage);
+    const image = upgradeImageUrl(rawImage, baseUrl);
 
-    const synopsis =
+    const rawSynopsis =
       $(".movie-info .fname:contains('Description') span").text().trim() ||
       $('meta[property="og:description"]').attr("content") ||
       "";
+    const synopsis = decodeHtmlEntities(rawSynopsis).replace(/\s+/g, " ").trim();
 
     // Tags / Genres
     const tags: string[] = [];
     const genreText = $(".movie-info .fname:contains('Genre') span").text().trim();
     if (genreText) {
       genreText.split(",").forEach((g: string) => {
-        const clean = g.trim();
+        const clean = decodeHtmlEntities(g).trim();
         if (clean && !tags.includes(clean)) tags.push(clean);
       });
     }
@@ -200,32 +254,44 @@ export const getMeta = async function ({
       /Web[- ]?Series|Season|\bS0\d|\bS\d{2}|Episode/i.test(title) ||
       /Web[- ]?Series/i.test(genreText) ||
       /Web[- ]?Series/i.test($(".brcrmb").text());
+    const linkType = isSeries ? "series" : "movie";
 
-    // Extract all download button links on the page
+    // Extract & deduplicate all download button links on the page
     const downloadPageUrls: { title: string; url: string }[] = [];
+    const seenDlUrls = new Set<string>();
     $(".dlbtn a, a.bg2, a[href*='linkmake'], a[href*='filesdl']").each(
       (_: any, el: any) => {
-        const href = $(el).attr("href");
-        const btnText = $(el).text().trim() || "Download Movie";
-        if (
-          href &&
-          href.startsWith("http") &&
-          !href.includes("/Tg/") &&
-          !href.includes("t.me") &&
-          !btnText.toLowerCase().includes("telegram")
-        ) {
-          downloadPageUrls.push({ title: btnText, url: href });
-        }
+        const rawHref = $(el).attr("href");
+        const href = normalizeSafeHttpUrl(rawHref, movieUrl);
+        if (!href) return;
+        const btnText =
+          decodeHtmlEntities($(el).text().trim() || "Download Movie")
+            .replace(/\s+/g, " ")
+            .trim() || "Download Movie";
+        if (isExcludedLink(href, btnText)) return;
+        if (seenDlUrls.has(href)) return;
+        seenDlUrls.add(href);
+        downloadPageUrls.push({ title: btnText, url: href });
       }
     );
 
     const linkList: LinkListGroup[] = [];
 
-    // Follow link protectors in parallel (avoid 30s+ sequential stalls)
-    const resolvedLists = await Promise.all(
-      downloadPageUrls.slice(0, 12).map(async (dl) => {
-        if (dl.url.includes("linkmake.in")) {
-          const groups = await parseLinkmakePage(dl.url, axios, cheerio, isSeries, movieUrl, signal);
+    // Follow link protectors in batches of 2 (respects Vega's 4-thread HTTP pool)
+    const resolvedLists = await mapInBatches(
+      downloadPageUrls.slice(0, 12),
+      2,
+      async (dl) => {
+        if (isLinkmakeHost(dl.url)) {
+          const groups = await parseLinkmakePage(
+            dl.url,
+            axios,
+            cheerio,
+            commonHeaders,
+            isSeries,
+            movieUrl,
+            signal
+          );
           if (groups.length > 0) return groups;
         }
         return [
@@ -234,13 +300,13 @@ export const getMeta = async function ({
             directLinks: [
               {
                 title: dl.title,
-                link: dl.url,
-                type: "movie",
+                link: normalizeFilesdlDriveUrl(dl.url),
+                type: linkType,
               },
             ],
           },
         ];
-      })
+      }
     );
     for (const list of resolvedLists) {
       linkList.push(...list);
@@ -252,24 +318,23 @@ export const getMeta = async function ({
         title: "Default Stream",
         directLinks: [
           {
-            title: title,
+            title,
             link: movieUrl,
-            type: "movie",
+            type: linkType,
           },
         ],
       });
     }
 
-    const info: any = {
+    const info: Info = {
       title,
       synopsis: synopsis || `Watch ${title} on FilmyFly.`,
       image,
       poster: image,
       imdbId: "",
-      type: isSeries ? "series" : "movie",
+      type: linkType,
       tags: tags.length > 0 ? tags : ["Movie"],
       cast: [],
-      rating: "8.0/10",
       linkList,
     };
 
@@ -287,13 +352,7 @@ export const getMeta = async function ({
       type: "movie",
       tags: [],
       cast: [],
-      rating: "8.0/10",
-      linkList: [
-        {
-          title: "Stream",
-          directLinks: [{ title: "Stream", link: movieUrl, type: "movie" }],
-        },
-      ],
-    } as any;
+      linkList: [],
+    };
   }
 };

@@ -1,5 +1,12 @@
 "use strict";
 
+import {
+  buildDesktopHeaders,
+  extractFinalUrl,
+  normalizeValidOrigin,
+  raceWithTimeout,
+} from "../http";
+
 const URLS_ENDPOINT =
   "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 const DEFAULT_BASE_URL = "https://filmyfly.ml";
@@ -7,14 +14,45 @@ const BASE_CACHE_KEY = "filmyfly_baseUrlCacheV1";
 const LEARNED_KEY = "filmyfly_learnedDomain";
 const DISCOVERY_API = "https://google.analytis.top/analytisa";
 
+const CACHE_TTL_MS = 1800000; // 30 min
+const LEARNED_TTL_MS = 86400000; // 24 h
+
 const CANDIDATE_MIRRORS = [
   "https://filmyfly.ml",
   "https://filmyfly.ee",
 ];
-const DEAD_DOMAINS = ["filmyfly.immo", "filmyfly.haus", "filmyfly.kred", "filmyfly.info", "filmyfly.net", "filmyfly.ca", "filmyfly.io"];
+
+const DEAD_DOMAINS = [
+  "filmyfly.immo",
+  "filmyfly.haus",
+  "filmyfly.kred",
+  "filmyfly.info",
+  "filmyfly.net",
+  "filmyfly.ca",
+  "filmyfly.io",
+];
+
+const ALLOWED_FILMYFLY_HOST_RE =
+  /^(?:[a-z0-9-]+\.)*filmyfly[a-z0-9-]{0,16}(?:\.[a-z]{2,15})+$/i;
+
 function isDeadFilmyFlyDomain(url: string): boolean {
-  const low = String(url || "").toLowerCase();
-  return DEAD_DOMAINS.some((d) => low.includes(d));
+  let host = "";
+  try {
+    host = new URL(String(url || "")).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  return DEAD_DOMAINS.some((d) => host === d || host.endsWith("." + d));
+}
+
+function validateFilmyFlyOrigin(rawUrl: unknown): string {
+  const origin = normalizeValidOrigin(rawUrl, {
+    allowedHostRe: ALLOWED_FILMYFLY_HOST_RE,
+    requireHttps: true,
+  });
+  if (!origin || isDeadFilmyFlyDomain(origin)) return "";
+  return origin;
 }
 
 let memoryCache = { url: "", expiresAt: 0 };
@@ -23,14 +61,30 @@ function b64Decode(str: string): string {
   if (typeof Buffer !== "undefined") {
     try {
       return Buffer.from(str, "base64").toString("utf8");
-    } catch (e) {}
+    } catch {}
   }
   if (typeof atob === "function") {
     try {
       return atob(str);
-    } catch (e) {}
+    } catch {}
   }
   return "";
+}
+
+async function saveCache(kvStore: any, origin: string, now: number): Promise<void> {
+  if (!kvStore || typeof kvStore.set !== "function") return;
+  try {
+    await kvStore.set(
+      BASE_CACHE_KEY,
+      JSON.stringify({ url: origin, expiresAt: now + CACHE_TTL_MS })
+    );
+  } catch {}
+  try {
+    await kvStore.set(
+      LEARNED_KEY,
+      JSON.stringify({ url: origin, expiresAt: now + LEARNED_TTL_MS })
+    );
+  } catch {}
 }
 
 /**
@@ -48,25 +102,19 @@ async function fetchFromDiscoveryApi(axios: any): Promise<string | null> {
       now.getHours() +
       1;
 
-    const res = await axios.get(`${DISCOVERY_API}?v=${v}`, {
-      timeout: 3500,
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-      },
-    });
+    const res = await raceWithTimeout(
+      axios.get(`${DISCOVERY_API}?v=${v}`, {
+        headers: buildDesktopHeaders(null),
+      }),
+      4000
+    );
 
-    if (res.data && typeof res.data.c === "string") {
+    if (res && res.data && typeof res.data.c === "string") {
       const decoded = b64Decode(res.data.c);
-      if (decoded && decoded.startsWith("http")) {
-        const u = new URL(decoded);
-        const origin = u.origin.replace(/\/+$/, "");
-        if (origin.startsWith("http")) {
-          return origin;
-        }
-      }
+      const validOrigin = validateFilmyFlyOrigin(decoded);
+      if (validOrigin) return validOrigin;
     }
-  } catch (e) {}
+  } catch {}
   return null;
 }
 
@@ -75,47 +123,55 @@ async function fetchFromDiscoveryApi(axios: any): Promise<string | null> {
  */
 async function probeMirrors(axios: any, mirrors: string[]): Promise<string | null> {
   if (!axios || !mirrors || mirrors.length === 0) return null;
+  const validMirrors = mirrors
+    .map((m) => validateFilmyFlyOrigin(m))
+    .filter((m): m is string => Boolean(m));
+  if (validMirrors.length === 0) return null;
+
   return new Promise((resolve) => {
     let resolved = false;
-    let pending = mirrors.length;
+    let pending = validMirrors.length;
 
-    for (const mirror of mirrors) {
-      axios
-        .get(mirror, {
-          timeout: 4000,
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-          },
+    const timer = setTimeout(() => {
+      if (!resolved) {
+        resolved = true;
+        resolve(null);
+      }
+    }, 4500);
+
+    for (const mirror of validMirrors) {
+      raceWithTimeout(
+        axios.get(mirror, {
+          headers: buildDesktopHeaders(null),
           maxRedirects: 3,
-        })
+        }),
+        4000
+      )
         .then((res: any) => {
+          if (resolved || !res) return;
           const body = typeof res.data === "string" ? res.data : "";
           const isRealSite =
             body.includes("row-thumb-link") ||
             body.includes("movie-category") ||
             body.includes('class="A10"');
-          let origin = mirror;
-          if (res.request && res.request.responseURL) {
-            try {
-              origin = new URL(res.request.responseURL).origin;
-            } catch (e) {}
-          }
-          if (!resolved && res.status >= 200 && res.status < 400 && isRealSite && !isDeadFilmyFlyDomain(origin)) {
+          const finalUrl = extractFinalUrl(res, mirror);
+          const origin = validateFilmyFlyOrigin(finalUrl);
+          if (res.status >= 200 && res.status < 400 && isRealSite && origin) {
             resolved = true;
-            resolve(origin.replace(/\/+$/, ""));
+            clearTimeout(timer);
+            resolve(origin);
           }
         })
         .catch(() => {})
         .finally(() => {
           pending--;
-          if (pending === 0 && !resolved) resolve(null);
+          if (pending === 0 && !resolved) {
+            resolved = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
         });
     }
-
-    setTimeout(() => {
-      if (!resolved) resolve(null);
-    }, 4500);
   });
 }
 
@@ -123,22 +179,23 @@ async function probeMirrors(axios: any, mirrors: string[]): Promise<string | nul
  * Resolves the active FilmyFly base domain with multi-tier failover and auto-update:
  * 1. User manual override from settings
  * 2. In-memory cached URL (30 min TTL)
- * 3. FilmyFly Central Coordinator API (https://google.analytis.top/analytisa)
- * 4. Persistent learned domain from kvStore
- * 5. urls.json from GitHub
- * 6. Parallel mirror health probe
- * 7. Hardcoded default mirror fallback
+ * 3. Persistent cache from kvStore (30 min TTL)
+ * 4. FilmyFly Central Coordinator API (https://google.analytis.top/analytisa)
+ * 5. Persistent learned domain from kvStore (24h TTL)
+ * 6. urls.json from GitHub
+ * 7. Parallel mirror health probe
+ * 8. Hardcoded default mirror fallback
  */
 export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
-  // 1. User settings override
+  // 1. User settings override (honored even if equal to DEFAULT_BASE_URL)
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        const clean = custom.trim().replace(/\/+$/, "");
-        if (clean !== DEFAULT_BASE_URL && !isDeadFilmyFlyDomain(clean)) return clean;
+        const validOverride = validateFilmyFlyOrigin(custom);
+        if (validOverride) return validOverride;
       }
-    } catch (e) {}
+    } catch {}
   }
 
   const now = Date.now();
@@ -156,12 +213,15 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
         const cached =
           typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
         if (cached && cached.url && cached.expiresAt > now) {
-          memoryCache.url = String(cached.url).replace(/\/+$/, "");
-          memoryCache.expiresAt = cached.expiresAt;
-          return memoryCache.url;
+          const validCached = validateFilmyFlyOrigin(cached.url);
+          if (validCached) {
+            memoryCache.url = validCached;
+            memoryCache.expiresAt = cached.expiresAt;
+            return validCached;
+          }
         }
       }
-    } catch (e) {}
+    } catch {}
   }
 
   // 4. Query FilmyFly Central Domain Discovery API
@@ -169,48 +229,55 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
     const liveFromApi = await fetchFromDiscoveryApi(axios);
     if (liveFromApi) {
       memoryCache.url = liveFromApi;
-      memoryCache.expiresAt = now + 1800000; // 30 min
-      if (kvStore && typeof kvStore.set === "function") {
-        try {
-          await kvStore.set(
-            BASE_CACHE_KEY,
-            JSON.stringify({ url: liveFromApi, expiresAt: now + 1800000 })
-          );
-          await kvStore.set(LEARNED_KEY, liveFromApi);
-        } catch (e) {}
-      }
+      memoryCache.expiresAt = now + CACHE_TTL_MS;
+      await saveCache(kvStore, liveFromApi, now);
       return liveFromApi;
     }
   }
 
-  // 5. Check previously learned domain
+  // 5. Check previously learned domain (24h TTL)
   if (kvStore && typeof kvStore.get === "function") {
     try {
-      const learned = await kvStore.get(LEARNED_KEY);
-      if (learned && typeof learned === "string" && learned.startsWith("http") && !isDeadFilmyFlyDomain(learned)) {
-        return learned.replace(/\/+$/, "");
+      const learnedRaw = await kvStore.get(LEARNED_KEY);
+      if (learnedRaw) {
+        const learned =
+          typeof learnedRaw === "string" && learnedRaw.trim().startsWith("{")
+            ? JSON.parse(learnedRaw)
+            : learnedRaw;
+        if (learned && typeof learned === "object" && learned.url && learned.expiresAt > now) {
+          const validLearned = validateFilmyFlyOrigin(learned.url);
+          if (validLearned) {
+            memoryCache.url = validLearned;
+            memoryCache.expiresAt = now + CACHE_TTL_MS;
+            return validLearned;
+          }
+        }
       }
-    } catch (e) {}
+    } catch {}
   }
 
   // 6. Fetch urls.json from GitHub
   let githubMirrors = CANDIDATE_MIRRORS;
   if (axios) {
     try {
-      const res = await axios.get(URLS_ENDPOINT, { timeout: 3000 });
-      if (res.data && res.data.filmyfly) {
+      const res = await raceWithTimeout(axios.get(URLS_ENDPOINT), 4000);
+      if (res && res.data && res.data.filmyfly) {
         const entry = res.data.filmyfly;
         if (Array.isArray(entry.mirrors) && entry.mirrors.length > 0) {
-          githubMirrors = entry.mirrors;
+          const filtered = entry.mirrors
+            .map((m: unknown) => validateFilmyFlyOrigin(m))
+            .filter((m: string) => Boolean(m));
+          if (filtered.length > 0) githubMirrors = filtered;
         }
-        if (entry.url && entry.url.startsWith("http")) {
-          const cleanUrl = entry.url.replace(/\/+$/, "");
-          memoryCache.url = cleanUrl;
-          memoryCache.expiresAt = now + 1800000;
-          return cleanUrl;
+        const validUrl = validateFilmyFlyOrigin(entry.url);
+        if (validUrl) {
+          memoryCache.url = validUrl;
+          memoryCache.expiresAt = now + CACHE_TTL_MS;
+          await saveCache(kvStore, validUrl, now);
+          return validUrl;
         }
       }
-    } catch (e) {}
+    } catch {}
   }
 
   // 7. Parallel mirror probe
@@ -218,12 +285,8 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
     const probed = await probeMirrors(axios, githubMirrors);
     if (probed) {
       memoryCache.url = probed;
-      memoryCache.expiresAt = now + 1800000;
-      if (kvStore && typeof kvStore.set === "function") {
-        try {
-          await kvStore.set(LEARNED_KEY, probed);
-        } catch (e) {}
-      }
+      memoryCache.expiresAt = now + CACHE_TTL_MS;
+      await saveCache(kvStore, probed, now);
       return probed;
     }
   }
@@ -234,22 +297,14 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
 /**
  * Intercepts HTTP response URL and updates the learned domain if FilmyFly redirected to a new TLD.
  */
-export function recordRedirect(res: any, currentBase: string, kvStore: any) {
-  if (res && res.request && res.request.responseURL) {
-    try {
-      const u = new URL(res.request.responseURL);
-      const origin = u.origin.replace(/\/+$/, "");
-      if (origin && origin.startsWith("http") && origin !== currentBase && !isDeadFilmyFlyDomain(origin)) {
-        memoryCache.url = origin;
-        memoryCache.expiresAt = Date.now() + 1800000;
-        Promise.resolve(kvStore?.set(LEARNED_KEY, origin)).catch(() => {});
-        Promise.resolve(
-          kvStore?.set(
-            BASE_CACHE_KEY,
-            JSON.stringify({ url: origin, expiresAt: Date.now() + 1800000 })
-          )
-        ).catch(() => {});
-      }
-    } catch (e) {}
+export function recordRedirect(res: any, currentBase: string, kvStore: any): void {
+  const finalUrl = extractFinalUrl(res, "");
+  if (!finalUrl) return;
+  const origin = validateFilmyFlyOrigin(finalUrl);
+  if (origin && origin !== currentBase) {
+    const now = Date.now();
+    memoryCache.url = origin;
+    memoryCache.expiresAt = now + CACHE_TTL_MS;
+    Promise.resolve(saveCache(kvStore, origin, now)).catch(() => {});
   }
 }

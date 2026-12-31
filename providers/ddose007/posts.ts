@@ -1,24 +1,32 @@
 import { Post, ProviderContext } from "../types";
 import config from "../categories.config.json";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  normalizeSafeHttpUrl,
+  raceWithTimeout,
+} from "../http";
 import { getBaseUrl, recordRedirect } from "./domain";
 import { dedupeAcrossPages } from "../threeD";
-import { groupSeriesPosts } from "../series";
 
 "use strict";
 
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
-
-function normalizeUrl(url: string, baseUrl: string): string {
-  if (!url) return "";
-  if (url.startsWith("//")) return "https:" + url;
-  if (url.startsWith("http")) return url;
-  return `${baseUrl}${url.startsWith("/") ? "" : "/"}${url}`;
+function isPvtCdnUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase();
+    return host === "pvtcdn.com" || host.endsWith(".pvtcdn.com");
+  } catch {
+    return false;
+  }
 }
 
+/**
+ * Keep proxy relay ONLY for Post.image thumbnails because Vega's image loader
+ * sends no Referer header and pvtcdn.com returns 403 without Referer.
+ */
 function wrapImageProxy(imageUrl: string, baseUrl: string): string {
   if (!imageUrl) return "";
-  if (imageUrl.includes("pvtcdn.com")) {
+  if (isPvtCdnUrl(imageUrl)) {
     return `https://vega-tv.vercel.app/api/proxy?url=${encodeURIComponent(
       imageUrl
     )}&referer=${encodeURIComponent(baseUrl + "/")}`;
@@ -30,7 +38,24 @@ function getCategoryConfig(filter: string) {
   return config.categories.find((c) => c.filter === filter);
 }
 
-function parseVideoBlocks($, baseUrl: string): Post[] {
+function pickImageAttr(imgEl: any): string {
+  const candidates = [
+    imgEl.attr("data-src"),
+    imgEl.attr("data-lazy-src"),
+    imgEl.attr("src"),
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string") {
+      const trimmed = c.trim();
+      if (trimmed && !trimmed.toLowerCase().startsWith("data:")) {
+        return trimmed;
+      }
+    }
+  }
+  return "";
+}
+
+function parseVideoBlocks($: any, baseUrl: string): Post[] {
   const posts: Post[] = [];
   const seen = new Set<string>();
 
@@ -40,43 +65,35 @@ function parseVideoBlocks($, baseUrl: string): Post[] {
     const titleEl = $el.find("span.title, a.infos").first();
     const imgEl = $el.find("img.video-img, img").first();
     const durationEl = $el.find(".duration").first();
-    const viewsEl = $el.find(".views-number").first();
 
-    let link = linkEl.attr("href") || "";
-    if (!link || link === "#" || link.startsWith("javascript:")) return;
-    link = normalizeUrl(link, baseUrl);
+    const rawLink = linkEl.attr("href") || "";
+    if (!rawLink || rawLink === "#") return;
+    const link = normalizeSafeHttpUrl(rawLink, baseUrl);
+    if (!link) return;
 
     if (seen.has(link)) return;
     seen.add(link);
 
-    let image =
-      imgEl.attr("data-src") ||
-      imgEl.attr("src") ||
-      imgEl.attr("data-lazy-src") ||
-      "";
-    if (image.startsWith("data:")) {
-      image = imgEl.attr("data-src") || "";
-    }
-    image = wrapImageProxy(normalizeUrl(image, baseUrl), baseUrl);
+    const rawImage = pickImageAttr(imgEl);
+    const normalizedImage = normalizeSafeHttpUrl(rawImage, baseUrl);
+    const image = wrapImageProxy(normalizedImage, baseUrl);
 
-    let title =
+    const rawTitle =
       titleEl.text().trim() ||
       linkEl.attr("title") ||
       imgEl.attr("alt") ||
       "Untitled";
-
-    title = title.replace(/\s+/g, " ").trim();
+    const title = decodeHtmlEntities(rawTitle).replace(/\s+/g, " ").trim();
     if (!title || title.length < 2) return;
 
-    const tag = durationEl.text().trim() || undefined;
-    const cornerTag = tag;
+    const rawTag = durationEl.text().trim();
+    const tag = rawTag ? decodeHtmlEntities(rawTag).trim() : undefined;
 
     posts.push({
       title,
       link,
       image,
       tag,
-      cornerTag,
     });
   });
 
@@ -116,50 +133,51 @@ export async function getPosts(
 
   if (!axios || !cheerio) return [];
 
+  const curPage = Math.max(1, Math.floor(Number(page)) || 1);
   const baseUrl = await getBaseUrl(kvStore, axios);
   let targetUrl = baseUrl;
 
   if (!filter || filter === "homepage") {
-    targetUrl = page === 1 ? `${baseUrl}/` : `${baseUrl}/page/${page}/`;
+    targetUrl = curPage === 1 ? `${baseUrl}/` : `${baseUrl}/page/${curPage}/`;
   } else {
     const catCfg = getCategoryConfig(filter);
     if (catCfg) {
       const query = filter === "rel_other" ? "uncle" : (catCfg.title || filter).toLowerCase();
       const q = encodeURIComponent(query);
-      targetUrl = page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
+      targetUrl = curPage === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${curPage}/?s=${q}`;
     } else {
       const cleanFilter = filter.replace(/^\/+|\/+$/g, "");
       targetUrl =
-        page === 1
+        curPage === 1
           ? `${baseUrl}/${cleanFilter}/`
-          : `${baseUrl}/${cleanFilter}/page/${page}/`;
+          : `${baseUrl}/${cleanFilter}/page/${curPage}/`;
     }
   }
 
   try {
-    const res = await axios.get(targetUrl, {
-      timeout: 9000,
-      signal,
-      headers: {
-        ...(providerContext?.commonHeaders || {}),
-        "User-Agent": USER_AGENT,
-        Referer: `${baseUrl}/`,
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-      },
-    });
+    const res = await raceWithTimeout(
+      axios.get(targetUrl, {
+        signal,
+        headers: buildDesktopHeaders(providerContext?.commonHeaders, {
+          Referer: `${baseUrl}/`,
+        }),
+      }),
+      8000,
+      signal
+    );
 
     recordRedirect(res, baseUrl, kvStore);
 
+    if (!res || typeof res.data !== "string") return [];
     const $ = cheerio.load(res.data);
     const posts = parseVideoBlocks($, baseUrl);
     const deduped = await dedupeAcrossPages(
       kvStore,
       `ddose007:${filter || "homepage"}`,
       posts,
-      page
+      curPage
     );
-    return groupSeriesPosts(deduped || []);
+    return deduped || [];
   } catch (e: any) {
     return [];
   }
@@ -196,37 +214,40 @@ export async function getSearchPosts(
   const axios = providerContext?.axios;
   const cheerio = providerContext?.cheerio;
 
-  if (!axios || !cheerio || !searchQuery) return [];
+  const query = String(searchQuery || "").trim();
+  if (!axios || !cheerio || !query) return [];
 
+  const curPage = Math.max(1, Math.floor(Number(page)) || 1);
   const baseUrl = await getBaseUrl(kvStore, axios);
-  const q = encodeURIComponent(searchQuery);
+  const q = encodeURIComponent(query);
 
   const targetUrl =
-    page === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${page}/?s=${q}`;
+    curPage === 1 ? `${baseUrl}/?s=${q}` : `${baseUrl}/page/${curPage}/?s=${q}`;
 
   try {
-    const res = await axios.get(targetUrl, {
-      timeout: 8000,
-      signal,
-      headers: {
-        "User-Agent": USER_AGENT,
-        Referer: baseUrl,
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-      },
-    });
+    const res = await raceWithTimeout(
+      axios.get(targetUrl, {
+        signal,
+        headers: buildDesktopHeaders(providerContext?.commonHeaders, {
+          Referer: `${baseUrl}/`,
+        }),
+      }),
+      8000,
+      signal
+    );
 
     recordRedirect(res, baseUrl, kvStore);
 
+    if (!res || typeof res.data !== "string") return [];
     const $ = cheerio.load(res.data);
     const posts = parseVideoBlocks($, baseUrl);
     const deduped = await dedupeAcrossPages(
       kvStore,
-      `ddose007:search:${searchQuery.trim().toLowerCase()}`,
+      `ddose007:search:${query.toLowerCase()}`,
       posts,
-      page
+      curPage
     );
-    return groupSeriesPosts(deduped || []);
+    return deduped || [];
   } catch (e: any) {
     return [];
   }

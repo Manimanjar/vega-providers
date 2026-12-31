@@ -2,16 +2,6 @@ import { Post, ProviderContext } from "../types";
 import config from "../categories.config.json";
 import {
   is3DOn,
-  ensure3DPool,
-  warm3DInBackground,
-  getBucketPosts,
-  intersectWithPool,
-  poolTitleSearch,
-  poolCategorySearch,
-  searchTermsFor,
-  titleMatchesAnyKeyword,
-  classifyRelation,
-  dedupePosts,
   dedupeAcrossPages,
   keepLongEnough,
   getPooledCategoryPage,
@@ -19,19 +9,26 @@ import {
   THREE_D_KEYWORD_STRINGS,
 } from "../threeD";
 import { groupSeriesPosts } from "../series";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  extractFinalUrl,
+  isAbortError,
+  normalizeSafeHttpUrl,
+  normalizeValidOrigin,
+  raceWithTimeout,
+} from "../http";
 
 "use strict";
 
 var URLS_ENDPOINT =
   "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://www.xvideos.com";
-var memoryCache = { data: null, expiresAt: 0 };
-// Persistent base-URL cache key (kvStore survives sandbox re-evaluation;
-// module-level memoryCache does not, so without this every category
-// fetch paid a ~350ms urls.json round-trip before it even started).
+var XVIDEOS_HOST_RE = /(?:^|\.)xvideos\d*\.com$/i;
+var memoryCache = { data: null as any, expiresAt: 0 };
 var BASE_CACHE_KEY = "xvideos_baseUrlCacheV1";
 
-function formatDuration(totalSeconds) {
+function formatDuration(totalSeconds: number): string {
   var s = Math.max(0, Math.floor(totalSeconds || 0));
   if (!s) return "";
   var h = Math.floor(s / 3600);
@@ -40,142 +37,193 @@ function formatDuration(totalSeconds) {
   var mm = h > 0 ? String(m).padStart(2, "0") : String(m);
   return (h > 0 ? h + ":" + mm : mm) + ":" + String(sec).padStart(2, "0");
 }
-// NOTE: no module-global seen-video set. Dedup is per-page inside
-// parseVideoGrid. A global set made every refresh / category switch
-// return 0 posts once a video had been seen once (black screen).
 
-async function getBase(kvStore, axios) {
+async function getBase(kvStore: any, axios: any): Promise<{ baseUrl: string; hasOverride: boolean }> {
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var custom = await kvStore.get("baseUrlOverride");
-      if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        var cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom !== DEFAULT_BASE_URL) {
-          return cleanCustom;
-        }
+      var validCustom = normalizeValidOrigin(custom);
+      if (validCustom) {
+        return { baseUrl: validCustom, hasOverride: true };
       }
     } catch (e) {}
   }
 
   var now = Date.now();
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      var learned = await kvStore.get("xvideos_learnedDomain");
+      var validLearned = normalizeValidOrigin(learned, { allowedHostRe: XVIDEOS_HOST_RE });
+      if (validLearned) {
+        return { baseUrl: validLearned, hasOverride: false };
+      }
+    } catch (e) {}
+  }
+
   if (memoryCache.data && now < memoryCache.expiresAt) {
     var cachedEntry = memoryCache.data["xvideos"];
-    if (cachedEntry && cachedEntry.url) {
-      return cachedEntry.url.replace(/\/+$/, "");
+    var validMem = normalizeValidOrigin(cachedEntry && cachedEntry.url, {
+      allowedHostRe: XVIDEOS_HOST_RE,
+    });
+    if (validMem) {
+      return { baseUrl: validMem, hasOverride: false };
     }
   }
 
-  // Persistent cache: Vega re-evaluates the module per invoke, so the
-  // in-memory cache above is usually empty. kvStore is local and fast.
   if (kvStore && typeof kvStore.get === "function") {
     try {
       var cachedRaw = await kvStore.get(BASE_CACHE_KEY);
       if (cachedRaw) {
         var cached =
           typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && cached.expiresAt > Date.now()) {
-          return String(cached.url).replace(/\/+$/, "");
-        }
-      }
-    } catch (e) {}
-  }
-
-  if (axios) {
-    try {
-      var res = await axios.get(URLS_ENDPOINT, { timeout: 2500 });
-      if (res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = now + 3600000;
-        var entry = res.data["xvideos"];
-        if (entry && entry.url) {
-          var cleanEntry = entry.url.replace(/\/+$/, "");
-          if (kvStore && typeof kvStore.set === "function") {
-            try {
-              await kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: now + 3600000 })
-              );
-            } catch (e) {}
+        if (cached && cached.url && cached.expiresAt > now) {
+          var validCached = normalizeValidOrigin(String(cached.url), {
+            allowedHostRe: XVIDEOS_HOST_RE,
+          });
+          if (validCached) {
+            return { baseUrl: validCached, hasOverride: false };
           }
-          return cleanEntry;
         }
       }
     } catch (e) {}
   }
 
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      var learned = await kvStore.get("xvideos_learnedDomain");
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        return learned.replace(/\/+$/, "");
-      }
-    } catch (e) {}
+  // Never block cold start on urls.json; refresh opportunistically in background.
+  memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
+  memoryCache.expiresAt = now + 300000;
+  if (axios && typeof axios.get === "function") {
+    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500)
+      .then(function (res: any) {
+        if (res && res.data && typeof res.data === "object") {
+          memoryCache.data = res.data;
+          memoryCache.expiresAt = Date.now() + 3600000;
+          var entry = res.data["xvideos"];
+          var cleanEntry = normalizeValidOrigin(entry && entry.url, {
+            allowedHostRe: XVIDEOS_HOST_RE,
+          });
+          if (cleanEntry && kvStore && typeof kvStore.set === "function") {
+            Promise.resolve(
+              kvStore.set(
+                BASE_CACHE_KEY,
+                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 3600000 })
+              )
+            ).catch(function () {});
+          }
+        }
+      })
+      .catch(function () {});
   }
 
-  return DEFAULT_BASE_URL;
+  return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }
 
-function updateLearnedDomain(res, baseUrl, kvStore) {
+async function updateLearnedDomain(
+  res: any,
+  baseUrl: string,
+  kvStore: any,
+  hasOverride: boolean
+): Promise<void> {
+  if (hasOverride || !kvStore || typeof kvStore.set !== "function") return;
   try {
-    var finalUrl =
-      (res && res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
-      (res && res.config && res.config.url);
-    if (finalUrl && typeof finalUrl === "string") {
-      var parsed = new URL(finalUrl);
-      var origin = parsed.origin;
-      if (origin && origin !== baseUrl && kvStore && typeof kvStore.set === "function") {
-        kvStore.set("xvideos_learnedDomain", origin);
+    var finalUrl = extractFinalUrl(res, "");
+    if (finalUrl) {
+      var origin = normalizeValidOrigin(finalUrl, { allowedHostRe: XVIDEOS_HOST_RE });
+      if (origin && origin !== baseUrl) {
+        await Promise.resolve(kvStore.set("xvideos_learnedDomain", origin)).catch(function () {});
       }
     }
   } catch (e) {}
 }
 
-// Natural, case-insensitive title comparison ("Part 2" before "Part 10").
-// Implemented by hand so it behaves the same in every JS engine Vega's
-// sandbox may use, without relying on localeCompare options.
-function compareTitle(a, b) {
-  var ax = String(a).toLowerCase().split(/(\d+)/);
-  var bx = String(b).toLowerCase().split(/(\d+)/);
-  for (var i = 0; i < Math.max(ax.length, bx.length); i++) {
-    if (ax[i] === undefined) return -1;
-    if (bx[i] === undefined) return 1;
-    if (ax[i] === bx[i]) continue;
-    var an = Number(ax[i]);
-    var bn = Number(bx[i]);
-    if (!isNaN(an) && !isNaN(bn)) return an - bn;
-    return ax[i] < bx[i] ? -1 : 1;
-  }
-  return 0;
-}
-
-function interleavePosts(groups) {
-  var result = [];
+function interleavePosts(groups: any[][]): any[] {
+  var result: any[] = [];
   var maxLength = groups.reduce(function (max, group) {
-    return Math.max(max, group.length);
+    return Math.max(max, Array.isArray(group) ? group.length : 0);
   }, 0);
 
   for (var i = 0; i < maxLength; i++) {
     for (var g = 0; g < groups.length; g++) {
-      if (groups[g][i]) {
+      if (groups[g] && groups[g][i]) {
         result.push(groups[g][i]);
       }
     }
   }
 
-  var seen = new Set();
+  var seen = new Set<string>();
   return result.filter(function (post) {
-    if (!post || !post.link) {
-      return false;
-    }
-    if (seen.has(post.link)) {
-      return false;
-    }
+    if (!post || !post.link) return false;
+    if (seen.has(post.link)) return false;
     seen.add(post.link);
     return true;
   });
 }
 
-async function parseVideoGrid(options) {
+function isPlaceholderImage(url: string): boolean {
+  if (!url) return true;
+  var lower = url.toLowerCase();
+  return (
+    lower.startsWith("data:") ||
+    lower.startsWith("javascript:") ||
+    lower.indexOf("lightbox-blank.gif") !== -1 ||
+    lower.indexOf("/blank.gif") !== -1
+  );
+}
+
+function isAvifImage(url: string): boolean {
+  return /\.avif(?:\?|$)/i.test(url);
+}
+
+function pickCardImage(img: any, activeBase: string): string {
+  var candidates: string[] = [];
+  var pushCandidate = function (raw: any) {
+    if (!raw || typeof raw !== "string") return;
+    var cleaned = decodeHtmlEntities(raw).trim().replace(/THUMBNUM/g, "1");
+    if (!cleaned || isPlaceholderImage(cleaned)) return;
+    if (cleaned.startsWith("//")) cleaned = "https:" + cleaned;
+    var safe = normalizeSafeHttpUrl(cleaned, activeBase);
+    if (safe && candidates.indexOf(safe) === -1) {
+      candidates.push(safe);
+    }
+  };
+
+  var dataSrc = img.attr("data-src");
+  var dataSrcset = img.attr("data-srcset") || "";
+  var srcset = img.attr("srcset") || "";
+  var src = img.attr("src");
+
+  pushCandidate(dataSrc);
+  var srcsetAll = [dataSrcset, srcset];
+  for (var s = 0; s < srcsetAll.length; s++) {
+    var list = srcsetAll[s].split(",");
+    for (var i = 0; i < list.length; i++) {
+      var token = list[i].trim().split(/\s+/)[0];
+      pushCandidate(token);
+    }
+  }
+  pushCandidate(src);
+
+  for (var c = 0; c < candidates.length; c++) {
+    if (!isAvifImage(candidates[c])) return candidates[c];
+  }
+  return candidates[0] || "";
+}
+
+function isValidGridHtml(html: string): boolean {
+  if (!html) return false;
+  if (html.indexOf("thumb-block") !== -1) return true;
+  if (
+    /captcha|cloudflare|just a moment|access denied|attention required|verify you are human/i.test(
+      html
+    )
+  ) {
+    return false;
+  }
+  return /we\s+found\s+0\s+results|no\s+results\s+found|no\s+videos?\s+found|0\s+results|class=["'][^"']*no-results/i.test(
+    html
+  );
+}
+
+async function parseVideoGrid(options: any): Promise<any[] | null> {
   var url = options.url;
   var baseUrl = options.baseUrl;
   var axios = options.axios;
@@ -183,10 +231,14 @@ async function parseVideoGrid(options) {
   var commonHeaders = options.commonHeaders;
   var signal = options.signal;
   var kvStore = options.kvStore;
+  var hasOverride = !!options.hasOverride;
+  var minDuration = typeof options.minDuration === "number" ? options.minDuration : 0;
 
-  var candidateBases = [baseUrl, "https://www.xvideos.com", "https://www.xvideos3.com", "https://www.xvideos2.com"];
-  var seenBases = {};
-  var uniqueBases = [];
+  if (signal && signal.aborted) return null;
+
+  var candidateBases = [baseUrl, DEFAULT_BASE_URL, "https://www.xvideos3.com", "https://www.xvideos2.com"];
+  var seenBases: Record<string, boolean> = {};
+  var uniqueBases: string[] = [];
   for (var b = 0; b < candidateBases.length; b++) {
     var cb = String(candidateBases[b] || "").replace(/\/+$/, "");
     if (cb && !seenBases[cb]) {
@@ -196,10 +248,12 @@ async function parseVideoGrid(options) {
   }
 
   try {
-    var res = null;
-    var lastErr = null;
+    var res: any = null;
+    var validHtml = "";
+    var lastErr: any = null;
     var activeBase = baseUrl;
     for (var bi = 0; bi < uniqueBases.length; bi++) {
+      if (signal && signal.aborted) return null;
       var currentBase = uniqueBases[bi];
       var targetUrl = url;
       try {
@@ -208,46 +262,66 @@ async function parseVideoGrid(options) {
       } catch (e) {}
 
       for (var attempt = 0; attempt < 2; attempt++) {
+        if (signal && signal.aborted) return null;
         try {
-          res = await axios.get(targetUrl, {
-            timeout: 10000,
-            headers: Object.assign({}, commonHeaders, {
-              "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-              Referer: currentBase + "/",
-              Origin: currentBase,
-              Accept: "*/*",
-            }),
-            signal: signal,
-            maxRedirects: 5,
+          var reqHeaders = buildDesktopHeaders(commonHeaders, {
+            Referer: currentBase + "/",
+            Origin: currentBase,
+            Accept:
+              "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           });
-          activeBase = currentBase;
+          var candidateRes: any = await raceWithTimeout(
+            axios.get(targetUrl, {
+              timeout: 6000,
+              headers: reqHeaders,
+              signal: signal,
+              maxRedirects: 5,
+            }),
+            6000,
+            signal
+          );
+          var candidateHtml =
+            candidateRes && typeof candidateRes.data === "string"
+              ? candidateRes.data
+              : "";
+          if (candidateRes && candidateRes.status === 200 && isValidGridHtml(candidateHtml)) {
+            res = candidateRes;
+            validHtml = candidateHtml;
+            activeBase = currentBase;
+            break;
+          }
+          // Non-grid or block/captcha HTML — try next mirror instead of breaking.
           break;
-        } catch (e) {
+        } catch (e: any) {
           lastErr = e;
+          if (isAbortError(e, signal)) return null;
           var status = e && e.response && e.response.status;
           var code = e && e.code;
           if ((status === 429 || code === "ECONNRESET" || code === "ETIMEDOUT") && attempt === 0) {
             await new Promise(function (resolve) {
-              setTimeout(resolve, status === 429 ? 1200 : 250);
+              setTimeout(resolve, status === 429 ? 900 : 250);
             });
             continue;
           }
           break;
         }
       }
-      if (res && res.status === 200) break;
+      if (res && validHtml) break;
     }
-    if (!res) throw lastErr || new Error("no response from any mirror");
+    if (!res || !validHtml) {
+      if (lastErr) {
+        console.error("XVideos posts error:", lastErr && lastErr.message ? lastErr.message : lastErr);
+      }
+      return null;
+    }
 
-    updateLearnedDomain(res, activeBase, kvStore);
+    await updateLearnedDomain(res, activeBase, kvStore, hasOverride);
 
-    var html = res.data;
-    var $ = cheerio.load(html);
-    var posts = [];
-    var seenVideoIds = new Set();
+    var $ = cheerio.load(validHtml);
+    var posts: any[] = [];
+    var seenVideoIds = new Set<string>();
 
-    $(".thumb-block").each(function (_, element) {
+    $(".thumb-block").each(function (_: any, element: any) {
       var $el = $(element);
       var titleLink = $el.find("p.title a, .thumb-under p.title a, .title a").first();
       var rawTitle = titleLink.attr("title") || "";
@@ -256,6 +330,7 @@ async function parseVideoGrid(options) {
         cloned.find("span").remove();
         rawTitle = cloned.text().trim();
       }
+      rawTitle = decodeHtmlEntities(rawTitle).trim();
 
       var rawHref =
         titleLink.attr("href") ||
@@ -268,24 +343,21 @@ async function parseVideoGrid(options) {
       if (!rawTitle || /^(?:1080p?|720p?|480p?|4k|hd|cc|sd)(?:\s*(?:cc|hd))*$/i.test(rawTitle.trim())) {
         var parts = rawHref.split("/").filter(Boolean);
         var slug = parts[parts.length - 1] || "";
-        rawTitle = decodeURIComponent(slug.replace(/[_-]+/g, " "));
+        try {
+          rawTitle = decodeURIComponent(slug.replace(/[_-]+/g, " "));
+        } catch (e) {
+          rawTitle = slug.replace(/[_-]+/g, " ");
+        }
       }
 
       var idMatch = rawHref.match(/\/video(?:\.([a-zA-Z0-9_-]+)|\/([0-9]+))/i);
       var videoId = idMatch ? (idMatch[1] || idMatch[2]) : rawHref;
 
-      if (seenVideoIds.has(videoId)) {
-        return;
-      }
+      if (seenVideoIds.has(videoId)) return;
       seenVideoIds.add(videoId);
 
       var img = $el.find("img").first();
-      var rawSrcset = (img.attr("data-srcset") || "").split(",")[0].trim().split(/\s+/)[0];
-      var image =
-        img.attr("data-src") ||
-        rawSrcset ||
-        img.attr("src") ||
-        "";
+      var image = pickCardImage(img, activeBase);
 
       var duration = $el.find(".duration, .video-duration").first().text().trim();
       var durationSec = 0;
@@ -305,11 +377,8 @@ async function parseVideoGrid(options) {
           if (secMatch) durationSec += parseInt(secMatch[1], 10);
         }
       }
-      if (durationSec > 0 && durationSec < 120) return;
+      if (minDuration > 0 && durationSec > 0 && durationSec < minDuration) return;
       var hdTag = $el.find(".video-hd-mark").first().text().trim();
-      // Vega's card shows only ONE badge (cornerTag wins over tag), so
-      // the duration was invisible whenever a quality tag existed.
-      // Combine them: "14:00 • 1080P" keeps both in the one badge.
       var durationText = formatDuration(durationSec) || duration || undefined;
       var cornerTag = durationText
         ? hdTag
@@ -317,10 +386,8 @@ async function parseVideoGrid(options) {
           : durationText
         : hdTag || undefined;
 
-      var cleanHref = rawHref.replace(/\/THUMBNUM\//gi, "/0/");
-      var absoluteLink = cleanHref.startsWith("http")
-        ? cleanHref
-        : activeBase + (cleanHref.startsWith("/") ? "" : "/") + cleanHref;
+      var absoluteLink = normalizeSafeHttpUrl(rawHref, activeBase);
+      if (!absoluteLink) return;
 
       posts.push({
         title: rawTitle,
@@ -332,185 +399,41 @@ async function parseVideoGrid(options) {
       });
     });
 
-    // Alphabetical by title, so parts of the same clip sit together
-    // instead of roaming through the pool (was: longest first).
-    posts.sort(function (a, b) {
-      return compareTitle(a.title || "", b.title || "");
-    });
     return posts;
-  } catch (err) {
-    console.error("XVideos posts error:", err && err.message ? err.message : err);
-    return [];
+  } catch (err: any) {
+    if (!isAbortError(err, signal)) {
+      console.error("XVideos posts error:", err && err.message ? err.message : err);
+    }
+    return null;
   }
 }
 
-function getCategory(filter) {
+function getCategory(filter: string) {
   return config.categories.find(function (category) {
     return category.filter === filter;
   });
 }
 
-// 3D-only mode: the sweep searches each 3D keyword on XVideos
-// (/?k=<keyword>) and the shared engine buckets the results into the
-// 10 categories. See providers/threeD.ts for the full design.
-function build3DContext(opts) {
-  return {
-    kvStore: opts.kvStore,
-    fetchGrid: function (keyword) {
-      var targetUrl = opts.baseUrl + "/?k=" + encodeURIComponent(keyword) + "&p=0";
-      return parseVideoGrid({
-        url: targetUrl,
-        baseUrl: opts.baseUrl,
-        axios: opts.axios,
-        cheerio: opts.cheerio,
-        commonHeaders: opts.commonHeaders,
-        signal: opts.signal,
-        kvStore: opts.kvStore,
-      });
-    },
-    // Phase 2 of the sweep: "<term> 3d" + "<term> sfm" for MULTIPLE
-    // terms per category (user, 2026-11-18): the plain word, the
-    // step- form, then the cousin form — e.g. Sister searches
-    // "sister", "stepsister" and "cousin". One term alone misses
-    // videos the others find. XVideos keyword search is full-text
-    // AND, so these results are trustworthy directly — the site
-    // matched both the category and 3D. The grids are fetched
-    // SEQUENTIALLY with an 800ms gap: XVideos answers 429 when
-    // searches are hammered (3 x 429 in the first multi-term run),
-    // and the sweep already runs 5 categories at once.
-    fetchCategory3D: async function (filter, pool) {
-      var terms = searchTermsFor(filter, "xvideos", 3);
-      if (terms.length === 0) return [];
-      // Per-term results, then INTERLEAVED round-robin: if the
-      // terms were concatenated, the first term's videos would fill
-      // page 1 and the cousin term's videos would sit on page 2+
-      // (buried). Interleaving puts a cousin video on page 1 too.
-      var perTerm = [];
-      for (var ti = 0; ti < terms.length; ti++) {
-        var termResults = [];
-        for (var ki = 0; ki < 2; ki++) {
-          var kw = ki === 0 ? "3d" : "sfm";
-          var targetUrl =
-            opts.baseUrl + "/?k=" + encodeURIComponent(terms[ti] + " " + kw) + "&p=0";
-          try {
-            var grid = await parseVideoGrid({
-              url: targetUrl,
-              baseUrl: opts.baseUrl,
-              axios: opts.axios,
-              cheerio: opts.cheerio,
-              commonHeaders: opts.commonHeaders,
-              signal: opts.signal,
-              kvStore: opts.kvStore,
-            });
-            (grid || []).forEach(function (p) {
-              termResults.push(p);
-            });
-          } catch (e) {
-            // One failed term never fails the category.
-          }
-          if (ti < terms.length - 1 || ki === 0) {
-            await new Promise(function (resolve) {
-              setTimeout(resolve, 800);
-            });
-          }
-        }
-        perTerm.push(termResults);
-      }
-      var out = [];
-      var maxLen = 0;
-      for (var t = 0; t < perTerm.length; t++) maxLen = Math.max(maxLen, perTerm[t].length);
-      for (var i = 0; i < maxLen; i++) {
-        for (var t2 = 0; t2 < perTerm.length; t2++) {
-          if (perTerm[t2][i]) out.push(perTerm[t2][i]);
-        }
-      }
-      return out;
-    },
-    // Phase 2b of the sweep: the relation pool. Most relation videos
-    // carry an incest or family tag, so search "taboo 3d" /
-    // "taboo sfm" / "stepfamily 3d" / "family 3d" / "cousin 3d" /
-    // "cousin sfm" and classify each hit by its relation words
-    // (title only — XV cards carry no tags). XVideos search is
-    // full-text AND, so a hit here is incest, family or cousin
-    // content by the site's own index; a hit with no specific
-    // relation word in the title belongs to Incest. The cousin
-    // searches are here too (user, 2026-11-18): a "cousin sis"
-    // search can surface a "cousin brother" video, and the classify
-    // step below picks it up into Brother — nothing found is
-    // dropped just because it was found by another category's
-    // search. Returns { filter: [posts] }.
-    fetchRelationPool: async function (pool) {
-      // NOTE (2026-11-18): XVideos returns HTTP 404 for ANY search
-      // containing the word "incest" — including "incest 3d" and the
-      // /tags/incest page — while "taboo", "stepfamily", "stepmom"
-      // and "stepsister" all return 200 with the same content.
-      // So the incest legs use the site's own synonyms (taboo,
-      // stepfamily) instead of the blocked word. The classify step
-      // still matches "incest" in titles (that is matching, not
-      // searching, so the block does not apply).
-      var queries = ["taboo 3d", "taboo sfm", "stepfamily 3d", "stepfamily sfm", "family 3d", "family sfm", "cousin 3d", "cousin sfm"];
-      // Sequential with an 800ms gap (same 429 reason as Phase 2).
-      var groups = [];
-      for (var qi = 0; qi < queries.length; qi++) {
-        var targetUrl = opts.baseUrl + "/?k=" + encodeURIComponent(queries[qi]) + "&p=0";
-        try {
-          var g = await parseVideoGrid({
-            url: targetUrl,
-            baseUrl: opts.baseUrl,
-            axios: opts.axios,
-            cheerio: opts.cheerio,
-            commonHeaders: opts.commonHeaders,
-            signal: opts.signal,
-            kvStore: opts.kvStore,
-          });
-          groups.push(g || []);
-        } catch (e) {
-          groups.push([]);
-        }
-        if (qi < queries.length - 1) {
-          await new Promise(function (resolve) {
-            setTimeout(resolve, 800);
-          });
-        }
-      }
-      var out = {};
-      groups.forEach(function (g) {
-        (g || []).forEach(function (p) {
-          if (!p || !p.link) return;
-          // Widened: keep a hit whose title names 3D OR names a
-          // relation. The AND search already matched "3d" somewhere
-          // in the site's index (title/tags/description), so a
-          // title with a relation word but no 3D word is still a
-          // 3D relation video — dropping it would hide content.
-          if (!titleMatchesAnyKeyword(p.title) && classifyRelation(p.title, "").length === 0) return;
-          var filters = classifyRelation(p.title, "");
-          if (filters.length === 0) filters = ["incest"];
-          filters.forEach(function (f) {
-            if (!out[f]) out[f] = [];
-            out[f].push(p);
-          });
-        });
-      });
-      return out;
-    },
-  };
-}
-
-async function get3DPostsForFilter(ctx, filter, page) {
+async function get3DPostsForFilter(ctx: any, filter: string, page: number) {
   var baseUrl = ctx.baseUrl;
   var axios = ctx.axios;
   var cheerio = ctx.cheerio;
   var commonHeaders = ctx.commonHeaders;
   var signal = ctx.signal;
   var kvStore = ctx.kvStore;
+  var hasOverride = ctx.hasOverride;
 
   if (filter === "homepage" || !filter) {
     return getPooledSearchPage({
       kvStore: kvStore,
       query: "xvideos_3d_home",
       page: page,
+      minDuration: 120,
       terms: THREE_D_KEYWORD_STRINGS,
-      fetchTermPage: function (term, sp) {
+      shouldStop: function () {
+        return !!(signal && signal.aborted);
+      },
+      fetchTermPage: function (term: string, sp: number) {
         var pageIndex = Math.max(0, sp - 1);
         var targetUrl =
           baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -522,6 +445,8 @@ async function get3DPostsForFilter(ctx, filter, page) {
           commonHeaders: commonHeaders,
           signal: signal,
           kvStore: kvStore,
+          hasOverride: hasOverride,
+          minDuration: 120,
         });
       },
     });
@@ -530,10 +455,10 @@ async function get3DPostsForFilter(ctx, filter, page) {
   var category = getCategory(filter);
   var queries = category && category.xvideosQueries ? category.xvideosQueries : [];
   if (queries.length === 0) {
-    queries = [filter.replace(/^rel_/, "")];
+    queries = [String(filter).replace(/^rel_/, "")];
   }
 
-  var catTerms = [];
+  var catTerms: string[] = [];
   for (var qi = 0; qi < queries.length; qi++) {
     var rawQ = String(queries[qi]).replace(/\+/g, " ").trim();
     if (rawQ) {
@@ -546,8 +471,12 @@ async function get3DPostsForFilter(ctx, filter, page) {
     kvStore: kvStore,
     query: "xvideos_3d_cat_" + filter,
     page: page,
+    minDuration: 120,
     terms: catTerms,
-    fetchTermPage: function (term, sp) {
+    shouldStop: function () {
+      return !!(signal && signal.aborted);
+    },
+    fetchTermPage: function (term: string, sp: number) {
       var pageIndex = Math.max(0, sp - 1);
       var targetUrl =
         baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
@@ -559,37 +488,49 @@ async function get3DPostsForFilter(ctx, filter, page) {
         commonHeaders: commonHeaders,
         signal: signal,
         kvStore: kvStore,
+        hasOverride: hasOverride,
+        minDuration: 120,
       });
     },
   });
 }
 
-const getPostsImpl = async function (params) {
+const getPostsImpl = async function (params: any): Promise<{ posts: any[]; threeDOn: boolean }> {
+  if (!params || !params.providerContext || !params.providerContext.axios) {
+    return { posts: [], threeDOn: false };
+  }
   var filter = params.filter;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+
+  if (signal && signal.aborted) return { posts: [], threeDOn: false };
 
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
 
-  var baseUrl = await getBase(kvStore, axios);
+  var baseInfo = await getBase(kvStore, axios);
+  var baseUrl = baseInfo.baseUrl;
+  var hasOverride = baseInfo.hasOverride;
   var category = getCategory(filter);
 
-  // 3D-only mode: fast native 3D category routing
-  var threeDContext = {
-    baseUrl: baseUrl,
-    axios: axios,
-    cheerio: cheerio,
-    commonHeaders: commonHeaders,
-    signal: signal,
-    kvStore: kvStore,
-  };
-  if (await is3DOn(kvStore)) {
-    var threeDPosts = await get3DPostsForFilter(threeDContext, filter, page);
-    if (threeDPosts && threeDPosts.length > 0) return threeDPosts;
+  var threeDOn = await is3DOn(kvStore);
+  if (threeDOn) {
+    var threeDContext = {
+      baseUrl: baseUrl,
+      axios: axios,
+      cheerio: cheerio,
+      commonHeaders: commonHeaders,
+      signal: signal,
+      kvStore: kvStore,
+      hasOverride: hasOverride,
+    };
+    return {
+      posts: (await get3DPostsForFilter(threeDContext, filter, page)) || [],
+      threeDOn: true,
+    };
   }
 
   if (category && category.mode === "keep_existing") {
@@ -598,7 +539,7 @@ const getPostsImpl = async function (params) {
       pNum > 0
         ? baseUrl + "/?k=family&sort=length&p=" + pNum
         : baseUrl + "/?k=family&sort=length";
-    var famPosts = await parseVideoGrid({
+    var famPosts = (await parseVideoGrid({
       url: fUrl,
       baseUrl: baseUrl,
       axios: axios,
@@ -606,14 +547,18 @@ const getPostsImpl = async function (params) {
       commonHeaders: commonHeaders,
       signal: signal,
       kvStore: kvStore,
-    });
-    return dedupeAcrossPages(kvStore, "xvideos:family", famPosts, page);
+      hasOverride: hasOverride,
+      minDuration: 0,
+    })) || [];
+    return {
+      posts: await dedupeAcrossPages(kvStore, "xvideos:family", famPosts, page),
+      threeDOn: false,
+    };
   }
 
   if (category && category.mode === "random_feed") {
-    // General homepage sequential feed: page 1 = /, page 2 = /new/1/, page 3 = /new/2/ ...
     var targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/new/" + (page - 1) + "/";
-    var homePosts = await parseVideoGrid({
+    var homePosts = (await parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
       axios: axios,
@@ -621,146 +566,158 @@ const getPostsImpl = async function (params) {
       commonHeaders: commonHeaders,
       signal: signal,
       kvStore: kvStore,
-    });
-    return dedupeAcrossPages(kvStore, "xvideos:homepage", homePosts, page);
+      hasOverride: hasOverride,
+      minDuration: 0,
+    })) || [];
+    return {
+      posts: await dedupeAcrossPages(kvStore, "xvideos:homepage", homePosts, page),
+      threeDOn: false,
+    };
   }
 
   if (category && category.mode === "multi_query") {
     var queries = Array.isArray(category.xvideosQueries) ? category.xvideosQueries : [];
     if (queries.length === 0) {
-      return [];
+      return { posts: [], threeDOn: false };
     }
 
-    // Maximum content, nothing skipped (user, 2026-11-18): the old code
-    // fetched page N of every term, merged ~450 videos, and returned
-    // only the first 60 — the rest of that term-page never appeared on
-    // any app page. getPooledCategoryPage keeps the FULL merged pool
-    // for a term-page in kvStore and serves it in 60-video slices
-    // across consecutive app pages, so every video is eventually
-    // shown. fetchTermPage(tp) builds the pool for term-page tp.
-    var fetchTermPage = async function (tp) {
+    var fetchTermPage = async function (tp: number) {
       var pageIndex = Math.max(0, tp - 1);
-      var termResults = [];
-      for (var b = 0; b < queries.length; b += 4) {
-        var batch = queries.slice(b, b + 4);
+      var termResults: any[][] = [];
+      for (var b = 0; b < queries.length; b += 2) {
+        if (signal && signal.aborted) break;
+        var batch = queries.slice(b, b + 2);
         var batchRes = await Promise.all(
           batch.map(function (query) {
-            var targetUrl =
+            var qUrl =
               baseUrl +
               "/?k=" +
               encodeURIComponent(String(query).replace(/\+/g, " ")) +
               "&p=" +
               pageIndex;
             return parseVideoGrid({
-              url: targetUrl,
+              url: qUrl,
               baseUrl: baseUrl,
               axios: axios,
               cheerio: cheerio,
               commonHeaders: commonHeaders,
               signal: signal,
               kvStore: kvStore,
+              hasOverride: hasOverride,
+              minDuration: 0,
             });
           })
         );
-        for (var bi = 0; bi < batchRes.length; bi++) termResults.push(batchRes[bi]);
-        if (b + 4 < queries.length) {
+        for (var bi = 0; bi < batchRes.length; bi++) {
+          if (batchRes[bi]) termResults.push(batchRes[bi] as any[]);
+        }
+        if (b + 2 < queries.length && !(signal && signal.aborted)) {
           await new Promise(function (r) {
             setTimeout(r, 120);
           });
         }
       }
-      // Sort the merged list alphabetically (interleaving alone would
-      // scatter parts of the same clip again). No cap here — the pool
-      // cache slices it into 60-video app pages.
-      var merged = interleavePosts(termResults);
-      merged.sort(function (a, b) {
-        return compareTitle(a.title || "", b.title || "");
-      });
-      return merged;
+      return interleavePosts(termResults);
     };
-    return getPooledCategoryPage({
-      kvStore: kvStore,
-      filter: filter,
-      page: page,
-      fetchTermPage: fetchTermPage,
-    });
+    return {
+      posts: await getPooledCategoryPage({
+        kvStore: kvStore,
+        filter: filter,
+        page: page,
+        minDuration: 0,
+        fetchTermPage: fetchTermPage,
+      }),
+      threeDOn: false,
+    };
   }
 
   if (filter === "/family/" || filter === "/family") {
-    var pNum = page > 1 ? page - 1 : 0;
-    var fUrl =
-      pNum > 0
-        ? baseUrl + "/?k=family&sort=length&p=" + pNum
+    var fpNum = page > 1 ? page - 1 : 0;
+    var ffUrl =
+      fpNum > 0
+        ? baseUrl + "/?k=family&sort=length&p=" + fpNum
         : baseUrl + "/?k=family&sort=length";
-    return parseVideoGrid({
-      url: fUrl,
+    var familyDirect = (await parseVideoGrid({
+      url: ffUrl,
       baseUrl: baseUrl,
       axios: axios,
       cheerio: cheerio,
       commonHeaders: commonHeaders,
       signal: signal,
       kvStore: kvStore,
-    });
+      hasOverride: hasOverride,
+      minDuration: 0,
+    })) || [];
+    return { posts: familyDirect, threeDOn: false };
   }
 
-  // Fallback for old / cached filters ("/", "/?home=1", "4K", "Trending",
-  // "/c/...", "/tags/..."). targetUrl MUST be declared: in ESM strict
-  // mode assigning to an undeclared variable throws ReferenceError and
-  // getPosts rejects, so the provider showed a black screen.
-  var targetUrl;
+  var fallbackUrl: string;
   if (!filter || filter === "homepage" || filter === "/?home=1" || filter === "/") {
-    targetUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/new/" + (page - 1) + "/";
+    fallbackUrl = page <= 1 ? baseUrl + "/" : baseUrl + "/new/" + (page - 1) + "/";
   } else if (filter.startsWith("/c/")) {
     var cleanFilter = filter.replace(/\/+$/, "");
-    if (page === 1) {
-      targetUrl = baseUrl + cleanFilter + "/";
-    } else {
-      targetUrl = baseUrl + cleanFilter + "/" + (page - 1) + "/";
-    }
+    fallbackUrl =
+      page <= 1
+        ? baseUrl + cleanFilter + "/"
+        : baseUrl + cleanFilter + "/" + (page - 1) + "/";
   } else if (filter.includes("?")) {
-    var pageIndex = Math.max(0, page - 1);
-    targetUrl = baseUrl + filter + "&p=" + pageIndex;
+    var qPageIndex = Math.max(0, page - 1);
+    var normQFilter = filter.startsWith("/") ? filter : "/" + filter;
+    fallbackUrl = baseUrl + normQFilter + "&p=" + qPageIndex;
   } else {
-    var pageIndex = Math.max(0, page - 1);
-    targetUrl = pageIndex > 0 ? baseUrl + filter + pageIndex + "/" : baseUrl + filter;
+    var fPageIndex = Math.max(0, page - 1);
+    var normFilter = filter.startsWith("/") ? filter : "/" + filter;
+    if (!normFilter.endsWith("/")) normFilter += "/";
+    fallbackUrl =
+      fPageIndex > 0 ? baseUrl + normFilter + fPageIndex + "/" : baseUrl + normFilter;
   }
 
-  var fallbackPosts = await parseVideoGrid({
-    url: targetUrl,
+  var fallbackPosts = (await parseVideoGrid({
+    url: fallbackUrl,
     baseUrl: baseUrl,
     axios: axios,
     cheerio: cheerio,
     commonHeaders: commonHeaders,
     signal: signal,
     kvStore: kvStore,
-  });
-  return dedupeAcrossPages(kvStore, "xvideos:" + (filter || "homepage"), fallbackPosts, page);
+    hasOverride: hasOverride,
+    minDuration: 0,
+  })) || [];
+  return {
+    posts: await dedupeAcrossPages(kvStore, "xvideos:" + (filter || "homepage"), fallbackPosts, page),
+    threeDOn: false,
+  };
 };
 
-// Parts grouping is applied here, once, to every list this provider
-// returns (normal feed, 3D buckets, search) — parts of one video
-// become one card (first part's thumbnail and title, badge "N parts")
-// and the rest are reachable from its detail. See providers/series.ts.
-export const getPosts = async function (params) {
-  var posts = await getPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+export const getPosts = async function (params: any): Promise<Post[]> {
+  var res = await getPostsImpl(params);
+  var list = res.posts || [];
+  return groupSeriesPosts(res.threeDOn ? keepLongEnough(list) : list);
 };
 
-const getSearchPostsImpl = async function (params) {
+const getSearchPostsImpl = async function (params: any): Promise<{ posts: any[]; threeDOn: boolean }> {
+  if (!params || !params.providerContext || !params.providerContext.axios) {
+    return { posts: [], threeDOn: false };
+  }
   var searchQuery = params.searchQuery;
   var page = params.page;
   var signal = params.signal;
   var providerContext = params.providerContext;
+
+  if (signal && signal.aborted) return { posts: [], threeDOn: false };
+
+  var trimmedQuery = String(searchQuery || "").trim();
+  if (!trimmedQuery) return { posts: [], threeDOn: false };
 
   var axios = providerContext.axios;
   var cheerio = providerContext.cheerio;
   var commonHeaders = providerContext.commonHeaders;
   var kvStore = providerContext.kvStore;
 
-  var baseUrl = await getBase(kvStore, axios);
-  // Normalized query is the pool's key: same search = same pool, so
-  // scrolling reuses the cached results instead of re-fetching.
-  var normQuery = (searchQuery || "").trim().toLowerCase().replace(/\s+/g, " ");
+  var baseInfo = await getBase(kvStore, axios);
+  var baseUrl = baseInfo.baseUrl;
+  var hasOverride = baseInfo.hasOverride;
+  var normQuery = trimmedQuery.toLowerCase().replace(/\s+/g, " ");
 
   var threeDOn = await is3DOn(kvStore);
 
@@ -768,33 +725,41 @@ const getSearchPostsImpl = async function (params) {
     var terms = THREE_D_KEYWORD_STRINGS.map(function (kw) {
       return normQuery + " " + kw;
     });
-    return getPooledSearchPage({
-      kvStore: kvStore,
-      query: "3d:" + normQuery,
-      page: page,
-      terms: terms,
-      fetchTermPage: function (term, sp) {
-        var pageIndex = Math.max(0, sp - 1);
-        var targetUrl =
-          baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
-        return parseVideoGrid({
-          url: targetUrl,
-          baseUrl: baseUrl,
-          axios: axios,
-          cheerio: cheerio,
-          commonHeaders: commonHeaders,
-          signal: signal,
-          kvStore: kvStore,
-        });
-      },
-    });
+    return {
+      posts: await getPooledSearchPage({
+        kvStore: kvStore,
+        query: "3d:" + normQuery,
+        page: page,
+        minDuration: 120,
+        terms: terms,
+        shouldStop: function () {
+          return !!(signal && signal.aborted);
+        },
+        fetchTermPage: function (term: string, sp: number) {
+          var pageIndex = Math.max(0, sp - 1);
+          var targetUrl =
+            baseUrl + "/?k=" + encodeURIComponent(term) + "&sort=length&p=" + pageIndex;
+          return parseVideoGrid({
+            url: targetUrl,
+            baseUrl: baseUrl,
+            axios: axios,
+            cheerio: cheerio,
+            commonHeaders: commonHeaders,
+            signal: signal,
+            kvStore: kvStore,
+            hasOverride: hasOverride,
+            minDuration: 120,
+          });
+        },
+      }),
+      threeDOn: true,
+    };
   }
 
-  // General content: sequential site search from page 1 till last page
-  var fetchSitePage = function (sp) {
+  var fetchSitePage = function (sp: number) {
     var pageIndex = Math.max(0, sp - 1);
     var targetUrl =
-      baseUrl + "/?k=" + encodeURIComponent(searchQuery.trim()) + "&sort=length&p=" + pageIndex;
+      baseUrl + "/?k=" + encodeURIComponent(trimmedQuery) + "&sort=length&p=" + pageIndex;
     return parseVideoGrid({
       url: targetUrl,
       baseUrl: baseUrl,
@@ -803,19 +768,28 @@ const getSearchPostsImpl = async function (params) {
       commonHeaders: commonHeaders,
       signal: signal,
       kvStore: kvStore,
+      hasOverride: hasOverride,
+      minDuration: 0,
     });
   };
 
-  return getPooledSearchPage({
-    kvStore: kvStore,
-    query: normQuery,
-    page: page,
-    fetchSitePage: fetchSitePage,
-  });
+  return {
+    posts: await getPooledSearchPage({
+      kvStore: kvStore,
+      query: normQuery,
+      page: page,
+      minDuration: 0,
+      shouldStop: function () {
+        return !!(signal && signal.aborted);
+      },
+      fetchSitePage: fetchSitePage,
+    }),
+    threeDOn: false,
+  };
 };
 
-// Parts grouping, same as getPosts above.
-export const getSearchPosts = async function (params) {
-  var posts = await getSearchPostsImpl(params);
-  return groupSeriesPosts(keepLongEnough(posts || []));
+export const getSearchPosts = async function (params: any): Promise<Post[]> {
+  var res = await getSearchPostsImpl(params);
+  var list = res.posts || [];
+  return groupSeriesPosts(res.threeDOn ? keepLongEnough(list) : list);
 };

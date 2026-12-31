@@ -2,64 +2,77 @@
   {
     "display_name": "XVideos",
     "value": "xvideos",
-    "version": "2.4.22",
+    "version": "2.4.23",
     "icon": "https://cdn-icons-png.flaticon.com/512/831/831331.png",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "Rule34Video",
     "value": "rule34video",
-    "version": "2.4.12",
+    "version": "2.4.13",
     "icon": "https://rule34video.com/apple-touch-icon.png",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "PornHub",
     "value": "pornhub",
-    "version": "2.4.16",
-    "icon": "https://www.pornhub.com/favicon.ico",
+    "version": "2.4.17",
+    "icon": "https://www.pornhub.org/favicon.ico",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "FilmyFly",
     "value": "filmyfly",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "icon": "https://img.iwebp.store/images/files/afaa901b76bc48d57a346319423035dd384208.png",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "FapHouse",
     "value": "faphouse",
-    "version": "1.0.6",
-    "icon": "https://assets-nss.fhcdnmedia.online/9d3f29d8666549ad223adec08efdc848cffcf297/fap-site/default/images/favicons/favicon-96x96.png",
+    "version": "1.0.7",
+    "icon": "https://faphouse.com/favicon.ico",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "Ddose007",
     "value": "ddose007",
-    "version": "1.0.8",
-    "icon": "https://cdn-icons-png.flaticon.com/512/831/831331.png",
+    "version": "1.0.9",
+    "icon": "https://ddose007.co/favicon.ico",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   },
   {
     "display_name": "XHamster",
     "value": "xhamster",
-    "version": "1.0.8",
+    "version": "1.0.9",
     "icon": "https://xhamster.com/favicon.ico",
     "type": "global",
     "disabled": false,
-    "hasSettings": true
+    "hasSettings": true,
+    "adult": true,
+    "capabilities": ["catalog", "stream", "search"]
   }
 ]

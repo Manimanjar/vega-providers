@@ -1,95 +1,96 @@
+import { normalizeValidOrigin } from "../http";
+
 "use strict";
 
-const URLS_ENDPOINT =
-  "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 export const DEFAULT_BASE_URL = "https://faphouse2.com";
-const BASE_CACHE_KEY = "faphouse_baseUrlCacheV1";
-const LEARNED_KEY = "faphouse_learnedDomain";
+export const BASE_CACHE_KEY = "faphouse_baseUrlCacheV1";
+export const LEARNED_KEY = "faphouse_learnedDomain";
 
-const CANDIDATE_MIRRORS = [
-  "https://faphouse2.com",
-  "https://faphouse.com",
-  "https://pl.faphouse.com",
-  "https://de.faphouse.com",
-  "https://fr.faphouse.com",
-  "https://it.faphouse.com",
-  "https://es.faphouse.com",
-];
+export const ALLOWED_FH_HOST_RE = /(?:^|\.)faphouse\d*\.com$/i;
+
+const BASE_CACHE_TTL_MS = 1800000; // 30 min
+const LEARNED_TTL_MS = 86400000; // 24 hours
+const DEFAULT_FALLBACK_TTL_MS = 300000; // 5 min
 
 let memoryCache = { url: "", expiresAt: 0 };
 
-/**
- * Probes candidate mirrors in parallel and returns the first healthy alive mirror.
- */
-async function probeMirrors(axios: any, mirrors: string[]): Promise<string | null> {
-  if (!axios || !mirrors || mirrors.length === 0) return null;
-  return new Promise((resolve) => {
-    let resolved = false;
-    let pending = mirrors.length;
-
-    for (const mirror of mirrors) {
-      axios
-        .get(mirror, {
-          timeout: 4000,
-          headers: {
-            "User-Agent":
-              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-            "Cookie": "siteMode=desktop; locale=en;",
-          },
-          maxRedirects: 3,
-        })
-        .then((res: any) => {
-          if (!resolved && res.status >= 200 && res.status < 400) {
-            resolved = true;
-            let origin = mirror;
-            if (res.request && res.request.responseURL) {
-              try {
-                origin = new URL(res.request.responseURL).origin;
-              } catch (e) {}
-            }
-            resolve(origin.replace(/\/+$/, ""));
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          pending--;
-          if (pending === 0 && !resolved) resolve(null);
-        });
-    }
-
-    setTimeout(() => {
-      if (!resolved) resolve(null);
-    }, 4500);
+export function validateFaphouseOrigin(rawUrl: unknown): string {
+  return normalizeValidOrigin(rawUrl, {
+    allowedHostRe: ALLOWED_FH_HOST_RE,
+    requireHttps: true,
   });
 }
 
+export function isSameOrigin(targetUrl: string, baseUrl: string): boolean {
+  try {
+    return new URL(targetUrl).origin === new URL(baseUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Resolves the active FapHouse base domain with multi-tier failover and auto-update:
- * 1. User manual override from settings
+ * Rewrites a link's origin to the active base URL origin only if it is already
+ * an allowed FapHouse host (or relative path). Preserves path, query, and hash.
+ */
+export function rewriteToBase(link: string, baseUrl: string): string {
+  if (!link || !baseUrl) return link;
+  try {
+    const base = new URL(baseUrl);
+    const trimmed = link.trim();
+    if (!/^https?:\/\//i.test(trimmed)) {
+      return new URL(trimmed, base.origin).toString();
+    }
+    const u = new URL(trimmed);
+    if (!ALLOWED_FH_HOST_RE.test(u.hostname.toLowerCase())) {
+      return trimmed;
+    }
+    if (u.origin !== base.origin) {
+      u.protocol = base.protocol;
+      u.host = base.host;
+      return u.toString();
+    }
+    return trimmed;
+  } catch {
+    return link;
+  }
+}
+
+/**
+ * Validates a urls.json payload for FapHouse against the strict host allowlist.
+ */
+export function parseUrlsJsonFaphouseOrigin(data: any): string {
+  const raw = data && data.faphouse && data.faphouse.url;
+  return validateFaphouseOrigin(raw);
+}
+
+/**
+ * Resolves the active FapHouse base domain:
+ * 1. User manual override from settings (validated, honored even if equal to default)
  * 2. In-memory cached URL (30 min TTL)
  * 3. Persistent cache from kvStore
- * 4. Learned domain from kvStore (auto-redirect)
- * 5. urls.json from GitHub
- * 6. Parallel mirror health probe
- * 7. Hardcoded default mirror fallback
+ * 4. Learned domain from kvStore (24h TTL; backward-compat legacy string)
+ * 5. Hardcoded default mirror fallback (no un-awaited background HTTP on cold start)
  */
-export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
-  // 1. User settings override
+export async function getBaseUrl(kvStore: any, _axios?: any): Promise<string> {
+  // 1. User settings override (honored even if equal to DEFAULT_BASE_URL)
   if (kvStore && typeof kvStore.get === "function") {
     try {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string" && custom.trim().length > 0) {
-        const clean = custom.trim().replace(/\/+$/, "");
-        if (clean !== DEFAULT_BASE_URL) return clean;
+        const validated = validateFaphouseOrigin(custom);
+        if (validated) return validated;
       }
-    } catch (e) {}
+    } catch {}
   }
 
   const now = Date.now();
 
   // 2. In-memory cache
   if (memoryCache.url && now < memoryCache.expiresAt) {
-    return memoryCache.url;
+    const validated = validateFaphouseOrigin(memoryCache.url);
+    if (validated) return validated;
+    memoryCache = { url: "", expiresAt: 0 };
   }
 
   // 3. Persistent cache from kvStore
@@ -100,48 +101,54 @@ export async function getBaseUrl(kvStore: any, axios: any): Promise<string> {
         const cached =
           typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
         if (cached && cached.url && cached.expiresAt > now) {
-          memoryCache = cached;
-          return cached.url;
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 4. Persistent learned domain
-  if (kvStore && typeof kvStore.get === "function") {
-    try {
-      const learned = await kvStore.get(LEARNED_KEY);
-      if (learned && typeof learned === "string" && learned.startsWith("http")) {
-        const clean = learned.trim().replace(/\/+$/, "");
-        memoryCache = { url: clean, expiresAt: now + 1800000 };
-        return clean;
-      }
-    } catch (e) {}
-  }
-
-  // 5. Return DEFAULT_BASE_URL immediately (0ms cold start) and refresh urls.json in background
-  memoryCache = { url: DEFAULT_BASE_URL, expiresAt: now + 300000 };
-  if (axios) {
-    axios
-      .get(URLS_ENDPOINT, { timeout: 3000 })
-      .then((res: any) => {
-        if (res.data && res.data.faphouse && res.data.faphouse.url) {
-          const remoteUrl = res.data.faphouse.url.replace(/\/+$/, "");
-          memoryCache = { url: remoteUrl, expiresAt: Date.now() + 1800000 };
-          if (kvStore && typeof kvStore.set === "function") {
-            kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache)).catch(() => {});
+          const validated = validateFaphouseOrigin(cached.url);
+          if (validated) {
+            memoryCache = { url: validated, expiresAt: cached.expiresAt };
+            return validated;
           }
         }
-      })
-      .catch(() => {});
+      }
+    } catch {}
   }
 
+  // 4. Persistent learned domain (24h TTL; backward-compat with legacy string)
+  if (kvStore && typeof kvStore.get === "function") {
+    try {
+      const learnedRaw = await kvStore.get(LEARNED_KEY);
+      let learnedUrl = "";
+      if (learnedRaw && typeof learnedRaw === "object") {
+        const ts = Number(learnedRaw.ts) || 0;
+        if (ts > 0 && now - ts < LEARNED_TTL_MS) {
+          learnedUrl = validateFaphouseOrigin(learnedRaw.url);
+        }
+      } else if (typeof learnedRaw === "string") {
+        const trimmed = learnedRaw.trim();
+        if (trimmed.startsWith("{")) {
+          const parsed = JSON.parse(trimmed);
+          const ts = Number(parsed && parsed.ts) || 0;
+          if (ts > 0 && now - ts < LEARNED_TTL_MS) {
+            learnedUrl = validateFaphouseOrigin(parsed && parsed.url);
+          }
+        } else {
+          // Legacy plain URL string
+          learnedUrl = validateFaphouseOrigin(trimmed);
+        }
+      }
+      if (learnedUrl) {
+        memoryCache = { url: learnedUrl, expiresAt: now + BASE_CACHE_TTL_MS };
+        return learnedUrl;
+      }
+    } catch {}
+  }
+
+  // 5. Immediate default fallback (avoids leaking un-awaited pool threads in fresh Workers)
+  memoryCache = { url: DEFAULT_BASE_URL, expiresAt: now + DEFAULT_FALLBACK_TTL_MS };
   return DEFAULT_BASE_URL;
 }
 
 /**
- * Automatically records a redirect to learn the active domain when a request
- * gets redirected to a new domain name.
+ * Automatically records a redirect when a request redirects to another
+ * allowlisted HTTPS FapHouse domain.
  */
 export async function recordRedirect(
   kvStore: any,
@@ -150,14 +157,38 @@ export async function recordRedirect(
 ): Promise<void> {
   if (!requestedUrl || !finalUrl || requestedUrl === finalUrl) return;
   try {
-    const origOrigin = new URL(requestedUrl).origin.replace(/\/+$/, "");
-    const finalOrigin = new URL(finalUrl).origin.replace(/\/+$/, "");
-    if (origOrigin !== finalOrigin && finalOrigin.startsWith("http")) {
-      memoryCache = { url: finalOrigin, expiresAt: Date.now() + 1800000 };
+    const origOrigin = validateFaphouseOrigin(requestedUrl);
+    const finalOrigin = validateFaphouseOrigin(finalUrl);
+    if (!finalOrigin) return;
+    if (origOrigin !== finalOrigin) {
+      const now = Date.now();
+      memoryCache = { url: finalOrigin, expiresAt: now + BASE_CACHE_TTL_MS };
       if (kvStore && typeof kvStore.set === "function") {
-        await kvStore.set(LEARNED_KEY, finalOrigin);
-        await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
+        try {
+          await kvStore.set(
+            LEARNED_KEY,
+            JSON.stringify({ url: finalOrigin, ts: now })
+          );
+        } catch {}
+        try {
+          await kvStore.set(BASE_CACHE_KEY, JSON.stringify(memoryCache));
+        } catch {}
       }
     }
-  } catch (e) {}
+  } catch {}
+}
+
+/**
+ * Clears the learned domain and cached base URL so the provider reverts to default.
+ */
+export async function resetLearnedDomain(kvStore: any): Promise<void> {
+  memoryCache = { url: "", expiresAt: 0 };
+  if (kvStore && typeof kvStore.delete === "function") {
+    try {
+      await kvStore.delete(LEARNED_KEY);
+    } catch {}
+    try {
+      await kvStore.delete(BASE_CACHE_KEY);
+    } catch {}
+  }
 }

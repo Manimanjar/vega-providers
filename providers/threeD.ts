@@ -1,6 +1,5 @@
 import config from "./categories.config.json";
-
-"use strict";
+import { fnv1aHex, safeKvKey } from "./http";
 
 // ---------------------------------------------------------------------------
 // 3D-only mode ("3D content only" toggle in the provider settings).
@@ -55,7 +54,7 @@ var THREE_D_PAGE_SIZE = 60; // same cap as the normal multi-query merge
 // first pages per keyword/term (to stay fast in the background), so
 // the pool's size is bounded by what the sites' top results hold —
 // that is the sites' content, not an artificial cap.
-var THREE_D_WAVE_SIZE = 5; // keywords fetched per wave (XVideos 429s on hammering)
+var THREE_D_WAVE_SIZE = 3; // stays within Vega v6's 4-thread ProviderHttpModule pool
 var THREE_D_WAVE_GAP_MS = 400; // pause between waves
 
 // ---------------------------------------------------------------------------
@@ -117,56 +116,94 @@ async function kvSetJson(kvStore, key, value) {
 // then every chunk and concatenates; save rewrites the chunks and
 // the meta. A failed write just means the next call re-fetches —
 // never a broken feed.
-var POOL_CHUNK_SIZE = 500;
+var POOL_CHUNK_SIZE = 400;
+var POOL_CHUNK_MAX_BYTES = 750000; // safely below Vega v6's 1 MB kvStore limit
+
+function safePageNum(value) {
+  var n = Math.floor(Number(value));
+  return Number.isFinite(n) && n >= 1 ? n : 1;
+}
+
+function chunkKeyFor(baseKey, gen, index) {
+  return gen ? baseKey + ":g" + gen + ":c" + index : baseKey + ":c" + index;
+}
 
 async function readChunkedPool(kvStore, baseKey) {
   var meta = await kvGetJson(kvStore, baseKey);
   if (!meta || typeof meta !== "object") return null;
-  var chunkCount =
-    typeof meta.chunkCount === "number" ? meta.chunkCount : 0;
+  var chunkCount = typeof meta.chunkCount === "number" ? meta.chunkCount : 0;
+  var gen = typeof meta.gen === "string" ? meta.gen : "";
   var posts = [];
   for (var i = 0; i < chunkCount; i++) {
-    var chunk = await kvGetJson(kvStore, baseKey + ":c" + i);
-    if (chunk && Array.isArray(chunk.posts)) {
-      for (var j = 0; j < chunk.posts.length; j++) {
-        posts.push(chunk.posts[j]);
-      }
+    var chunk = await kvGetJson(kvStore, chunkKeyFor(baseKey, gen, i));
+    // Treat any missing chunk as a cache miss rather than shifting offsets.
+    if (!chunk || !Array.isArray(chunk.posts)) return null;
+    for (var j = 0; j < chunk.posts.length; j++) {
+      posts.push(chunk.posts[j]);
     }
   }
   return { meta: meta, posts: posts };
 }
 
 async function writeChunkedPool(kvStore, baseKey, posts, meta) {
-  var chunkCount = Math.ceil(posts.length / POOL_CHUNK_SIZE);
-  // Write the new chunks first, then the meta (which carries the
-  // chunk count) — so a reader never sees a meta pointing at chunks
-  // that are not there yet.
-  for (var i = 0; i < chunkCount; i++) {
-    var slice = posts.slice(i * POOL_CHUNK_SIZE, (i + 1) * POOL_CHUNK_SIZE);
-    var ok = await kvSetJson(kvStore, baseKey + ":c" + i, { posts: slice });
+  var prevMeta = await kvGetJson(kvStore, baseKey);
+  var newGen = Date.now().toString(36) + Math.floor(Math.random() * 1296).toString(36);
+  // Split by both count and UTF-8 JSON byte budget so chunks never exceed 1 MB.
+  var chunks = [];
+  var current = [];
+  var currentBytes = 12;
+  for (var p = 0; p < posts.length; p++) {
+    var item = posts[p];
+    var itemBytes = 0;
+    try {
+      itemBytes = JSON.stringify(item).length + 2;
+    } catch (e) {
+      continue;
+    }
+    if (current.length > 0 && (current.length >= POOL_CHUNK_SIZE || currentBytes + itemBytes > POOL_CHUNK_MAX_BYTES)) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 12;
+    }
+    current.push(item);
+    currentBytes += itemBytes;
+  }
+  if (current.length > 0) chunks.push(current);
+
+  for (var i = 0; i < chunks.length; i++) {
+    var ok = await kvSetJson(kvStore, chunkKeyFor(baseKey, newGen, i), { posts: chunks[i] });
     if (!ok) return false;
   }
   var fullMeta = {};
-  for (var k in meta) fullMeta[k] = meta[k];
-  fullMeta.chunkCount = chunkCount;
-  return await kvSetJson(kvStore, baseKey, fullMeta);
+  for (var k in meta) {
+    if (Object.prototype.hasOwnProperty.call(meta, k)) fullMeta[k] = meta[k];
+  }
+  fullMeta.gen = newGen;
+  fullMeta.chunkCount = chunks.length;
+  var metaOk = await kvSetJson(kvStore, baseKey, fullMeta);
+  if (metaOk && prevMeta && typeof prevMeta.chunkCount === "number" && typeof kvStore.delete === "function") {
+    var oldGen = typeof prevMeta.gen === "string" ? prevMeta.gen : "";
+    for (var oldIdx = 0; oldIdx < prevMeta.chunkCount; oldIdx++) {
+      try {
+        await kvStore.delete(chunkKeyFor(baseKey, oldGen, oldIdx));
+      } catch (e) {}
+    }
+  }
+  return metaOk;
 }
 
-// Fetch (or read from cache) the full merged pool for one term-page of a
-// category, and record its size in the manifest. fetchTermPage(tp)
-// returns the merged, sorted, deduped posts for term-page tp. Pools are
-// stored per (filter, term-page) so going back to an earlier app page
-// does not re-fetch; kvStore sets are best-effort (a full store just
-// means the next request re-fetches, never a broken feed).
 async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
   var now = Date.now();
-  var cached = await kvGetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp);
+  var poolKey = safeKvKey(CAT_POOL_KEY + ":", filter + ":" + tp, 190);
+  var metaKey = safeKvKey(CAT_POOL_META_KEY + ":", filter, 190);
+  var cached = await readChunkedPool(kvStore, poolKey);
   if (
     cached &&
-    cached.tp === tp &&
+    cached.meta &&
+    cached.meta.tp === tp &&
     Array.isArray(cached.posts) &&
-    cached.ts &&
-    now - cached.ts < CAT_POOL_TTL_MS
+    cached.meta.ts &&
+    now - cached.meta.ts < CAT_POOL_TTL_MS
   ) {
     return cached.posts;
   }
@@ -174,64 +211,60 @@ async function getPoolForTermPage(kvStore, filter, tp, fetchTermPage) {
   if (rawPosts.length === 0) {
     return [];
   }
-  var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
+  var meta = await kvGetJson(kvStore, metaKey);
   var freshMeta = meta && meta.ts && now - meta.ts <= CAT_POOL_TTL_MS;
-  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes : [];
-  var seenKeys = tp > 1 && freshMeta && Array.isArray(meta.seenKeys) ? meta.seenKeys.slice() : [];
-  var seenMap = {};
-  for (var si = 0; si < seenKeys.length; si++) {
-    seenMap[seenKeys[si]] = true;
+  var sizes = freshMeta && Array.isArray(meta.sizes) ? meta.sizes.slice() : [];
+  var seenHashes = tp > 1 && freshMeta && Array.isArray(meta.seenHashes) ? meta.seenHashes.slice() : [];
+  var seenMap = Object.create(null);
+  for (var si = 0; si < seenHashes.length; si++) {
+    seenMap[seenHashes[si]] = true;
   }
   var posts = [];
   for (var pi = 0; pi < rawPosts.length; pi++) {
     var p = rawPosts[pi];
     if (!p || !p.link) continue;
     var k = normalizeLink(p.link);
-    if (!k || seenMap[k]) continue;
-    seenMap[k] = true;
-    seenKeys.push(k);
+    if (!k) continue;
+    var kh = fnv1aHex(k);
+    if (seenMap[kh]) continue;
+    seenMap[kh] = true;
+    seenHashes.push(kh);
     posts.push(p);
   }
-  if (seenKeys.length > 3000) {
-    seenKeys = seenKeys.slice(-3000);
+  if (seenHashes.length > 5000) {
+    seenHashes = seenHashes.slice(-5000);
   }
   while (sizes.length < tp) sizes.push(0);
   sizes[tp - 1] = posts.length;
-  await kvSetJson(kvStore, CAT_POOL_META_KEY + ":" + filter, {
-    sizes: sizes,
-    seenKeys: seenKeys,
-    ts: now,
-  });
-  await kvSetJson(kvStore, CAT_POOL_KEY + ":" + filter + ":" + tp, {
+  // Write chunked data FIRST, then update meta ONLY if the data write succeeded.
+  var wrotePool = await writeChunkedPool(kvStore, poolKey, posts, {
     tp: tp,
-    posts: posts,
     ts: now,
   });
+  if (wrotePool) {
+    await kvSetJson(kvStore, metaKey, {
+      sizes: sizes,
+      seenHashes: seenHashes,
+      ts: now,
+    });
+  }
   return posts;
 }
 
-// The 60-video slice for app page `page` of a category, drawn from the
-// pooled stream of all term-pages so nothing is ever dropped.
-// opts: { kvStore, filter, page, fetchTermPage }
 export async function getPooledCategoryPage(opts) {
   var kvStore = opts.kvStore;
   var filter = opts.filter;
-  var page = Math.max(1, opts.page || 1);
+  var page = safePageNum(opts.page);
   var fetchTermPage = opts.fetchTermPage;
-  // 120 s is the 3D-mode minimum. Callers in Normal mode pass 0 so the
-  // feed shows everything the site lists.
   var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var PAGE = CAT_POOL_PAGE_SIZE;
   var globalStart = (page - 1) * PAGE;
   var now = Date.now();
   try {
-    var meta = await kvGetJson(kvStore, CAT_POOL_META_KEY + ":" + filter);
+    var metaKey = safeKvKey(CAT_POOL_META_KEY + ":", filter, 190);
+    var meta = await kvGetJson(kvStore, metaKey);
     var sizes = meta && Array.isArray(meta.sizes) ? meta.sizes : [];
     if (!meta || !meta.ts || now - meta.ts > CAT_POOL_TTL_MS) sizes = [];
-    // Map the global index to (term-page, offset) using the manifest.
-    // Term-pages not yet fetched have size 0 in the manifest; if the
-    // index lands beyond every fetched pool, the next term-page is
-    // fetched below and the manifest fills in.
     var acc = 0;
     var tp = 1;
     var offset = globalStart;
@@ -249,9 +282,6 @@ export async function getPooledCategoryPage(opts) {
       tp = sizes.length + 1;
       offset = globalStart - acc;
     }
-    // A 60-video slice can straddle two term-pages (e.g. the last 30
-    // of tp1 plus the first 30 of tp2), so accumulate across term-pages
-    // until the page is full or the stream runs out.
     var result = [];
     var remaining = PAGE;
     var curTp = tp;
@@ -267,8 +297,16 @@ export async function getPooledCategoryPage(opts) {
         continue;
       }
       var take = pool.slice(curOffset, curOffset + remaining);
-      for (var k = 0; k < take.length; k++) result.push(take[k]);
-      remaining -= take.length;
+      for (var k = 0; k < take.length; k++) {
+        var item = take[k];
+        if (!item) continue;
+        if (minDuration > 0) {
+          var d = parsePostDurationSeconds(item);
+          if (d > 0 && d < minDuration) continue;
+        }
+        result.push(item);
+      }
+      remaining = PAGE - result.length;
       curOffset += take.length;
       if (curOffset >= pool.length) {
         curTp++;
@@ -277,12 +315,17 @@ export async function getPooledCategoryPage(opts) {
         break;
       }
     }
-    return minDuration > 0 ? keepLongEnough(result) : result;
+    return result;
   } catch (e) {
-    // kvStore trouble: fall back to the old behaviour (first 60 of the
-    // fetched term-page) rather than breaking the feed.
     var fallback = (await fetchTermPage(Math.max(1, page))) || [];
-    return fallback.slice(0, PAGE);
+    var out = minDuration > 0
+      ? fallback.filter(function (p) {
+          if (!p) return false;
+          var d = parsePostDurationSeconds(p);
+          return d === 0 || d >= minDuration;
+        })
+      : fallback;
+    return out.slice(0, PAGE);
   }
 }
 
@@ -325,7 +368,8 @@ var SEARCH_POOL_PAGE_SIZE = 60;
 export async function getPooledSearchPage(opts) {
   var kvStore = opts.kvStore;
   var query = opts.query || "";
-  var page = Math.max(1, opts.page || 1);
+  var page = safePageNum(opts.page);
+  var minDuration = typeof opts.minDuration === "number" ? opts.minDuration : 120;
   var fetchSitePage = opts.fetchSitePage;
   var fetchTermPage = opts.fetchTermPage;
   var shouldStop = opts.shouldStop;
@@ -342,7 +386,7 @@ export async function getPooledSearchPage(opts) {
   var extraPosts = opts.extraPosts || [];
   var PAGE = SEARCH_POOL_PAGE_SIZE;
   var now = Date.now();
-  var key = SEARCH_POOL_KEY + ":" + query;
+  var key = safeKvKey(SEARCH_POOL_KEY + ":", query, 190);
   try {
     // Chunked load: the meta (fetchedPages, curTermIdx, curTermPage, page map, ts) lives in
     // the base key; the posts live in 500-post chunks under it.
@@ -398,6 +442,7 @@ export async function getPooledSearchPage(opts) {
       ? (maxFetchesPerCall > 0 ? reqStart + PAGE : Math.max(page * PAGE, nextStart + PAGE))
       : (pageEnds[page] !== undefined && pageEnds[page] !== null ? pageEnds[page] : reqStart + PAGE);
     var fetchesThisCall = 0;
+    var hadTransientError = false;
     if (useTerms) {
       var nTerms = terms.length;
       if (!termPages || termPages.length !== nTerms) {
@@ -411,10 +456,10 @@ export async function getPooledSearchPage(opts) {
         curTermIdx = 0;
       }
       var emptyTermStreak = 0;
+      var retryGap = Math.max(400, fetchGapMs || 0);
       while (pool.length < wantEnd) {
         if (typeof shouldStop === "function" && shouldStop()) break;
         if (maxFetchesPerCall > 0 && fetchesThisCall >= maxFetchesPerCall) break;
-        // Find next active term round-robin starting at curTermIdx
         var activeIdx = -1;
         for (var step = 0; step < nTerms; step++) {
           var cand = (curTermIdx + step) % nTerms;
@@ -423,7 +468,7 @@ export async function getPooledSearchPage(opts) {
             break;
           }
         }
-        if (activeIdx === -1) break; // Every keyword reached its very last page
+        if (activeIdx === -1) break;
         if (fetchGapMs > 0 && fetchesThisCall > 0) {
           try {
             await new Promise(function (r) { setTimeout(r, fetchGapMs); });
@@ -433,13 +478,22 @@ export async function getPooledSearchPage(opts) {
         var currentTerm = terms[activeIdx];
         var reqPage = termPages[activeIdx];
         var pagePosts = [];
+        var fetchErrored = false;
         fetchesThisCall++;
         try {
-          pagePosts = (await fetchTermPage(currentTerm, reqPage)) || [];
+          var rawRes = await fetchTermPage(currentTerm, reqPage);
+          if (rawRes === null) {
+            fetchErrored = true;
+            pagePosts = [];
+          } else {
+            pagePosts = rawRes || [];
+          }
         } catch (e) {
+          fetchErrored = true;
           pagePosts = [];
         }
         var retireNow =
+          !fetchErrored &&
           pagePosts.length === 0 &&
           typeof shouldRetireTerm === "function" &&
           shouldRetireTerm(currentTerm, reqPage);
@@ -451,24 +505,38 @@ export async function getPooledSearchPage(opts) {
         ) {
           fetchesThisCall++;
           try {
-            await new Promise(function (r) {
-              setTimeout(r, 400);
-            });
-            pagePosts = (await fetchTermPage(currentTerm, reqPage)) || [];
+            await new Promise(function (r) { setTimeout(r, retryGap); });
+            var rawRetry = await fetchTermPage(currentTerm, reqPage);
+            if (rawRetry === null) {
+              fetchErrored = true;
+              pagePosts = [];
+            } else {
+              fetchErrored = false;
+              pagePosts = rawRetry || [];
+            }
           } catch (e) {
+            fetchErrored = true;
             pagePosts = [];
           }
           retireNow =
+            !fetchErrored &&
             pagePosts.length === 0 &&
             typeof shouldRetireTerm === "function" &&
             shouldRetireTerm(currentTerm, reqPage);
         }
         if (typeof shouldStop === "function" && shouldStop()) break;
+        // On transient error, advance round-robin to next term WITHOUT retiring this term.
+        if (fetchErrored && pagePosts.length === 0) {
+          hadTransientError = true;
+          curTermIdx = (activeIdx + 1) % nTerms;
+          emptyTermStreak++;
+          if (pool.length === 0 && emptyTermStreak >= 4) break;
+          continue;
+        }
         termPages[activeIdx] = reqPage + 1;
         curTermIdx = (activeIdx + 1) % nTerms;
         if (pagePosts.length === 0) {
           termEmpty[activeIdx]++;
-          // Retire immediately on 404/retired signal, empty page 1 after retry, or 2 consecutive empties.
           if (retireNow || reqPage === 1 || termEmpty[activeIdx] >= 2) {
             termDone[activeIdx] = true;
             emptyTermStreak++;
@@ -496,26 +564,44 @@ export async function getPooledSearchPage(opts) {
         if (typeof shouldStop === "function" && shouldStop()) break;
         var sp = fetchedPages + 1;
         var pagePosts = [];
+        var siteErrored = false;
         try {
-          pagePosts = (await fetchSitePage(sp)) || [];
+          var rawSiteRes = await fetchSitePage(sp);
+          if (rawSiteRes === null) {
+            siteErrored = true;
+            pagePosts = [];
+          } else {
+            pagePosts = rawSiteRes || [];
+          }
         } catch (e) {
+          siteErrored = true;
           pagePosts = [];
         }
         if (pagePosts.length === 0 && !(typeof shouldStop === "function" && shouldStop())) {
           try {
-            await new Promise(function (r) {
-              setTimeout(r, 400);
-            });
-            pagePosts = (await fetchSitePage(sp)) || [];
+            await new Promise(function (r) { setTimeout(r, 400); });
+            var rawSiteRetry = await fetchSitePage(sp);
+            if (rawSiteRetry === null) {
+              siteErrored = true;
+              pagePosts = [];
+            } else {
+              siteErrored = false;
+              pagePosts = rawSiteRetry || [];
+            }
           } catch (e) {
+            siteErrored = true;
             pagePosts = [];
           }
         }
-        fetchedPages = sp;
         if (typeof shouldStop === "function" && shouldStop()) break;
+        if (siteErrored && pagePosts.length === 0) {
+          hadTransientError = true;
+          break;
+        }
+        fetchedPages = sp;
         if (pagePosts.length === 0) {
           emptyStreak++;
-          if (emptyStreak >= 3) break; // Genuine end of results after 3 consecutive empty pages
+          if (emptyStreak >= 3) break;
           continue;
         }
         emptyStreak = 0;
@@ -551,22 +637,24 @@ export async function getPooledSearchPage(opts) {
     } else if (isFirstServe && slice.length === 0) {
       delete pageStarts[page];
     }
-    // Chunked save: posts go into 500-post chunks, meta into base key
-    await writeChunkedPool(kvStore, key, pool, {
-      rr: useTerms ? 1 : 0,
-      fetchedPages: fetchedPages,
-      curTermIdx: curTermIdx,
-      curTermPage: curTermPage,
-      termPages: termPages,
-      termEmpty: termEmpty,
-      termDup: termDup,
-      termDone: termDone,
-      nextStart: nextStart,
-      pageStarts: pageStarts,
-      pageEnds: pageEnds,
-      ts: now,
-    });
-    return keepLongEnough(slice);
+    // Never cache an empty result caused by transient errors for 1 hour.
+    if (pool.length > 0 || !hadTransientError) {
+      await writeChunkedPool(kvStore, key, pool, {
+        rr: useTerms ? 1 : 0,
+        fetchedPages: fetchedPages,
+        curTermIdx: curTermIdx,
+        curTermPage: curTermPage,
+        termPages: termPages,
+        termEmpty: termEmpty,
+        termDup: termDup,
+        termDone: termDone,
+        nextStart: nextStart,
+        pageStarts: pageStarts,
+        pageEnds: pageEnds,
+        ts: now,
+      });
+    }
+    return minDuration > 0 ? keepLongEnough(slice) : slice.filter(Boolean);
   } catch (e) {
     if (typeof fetchSitePage === "function") {
       var fallback = (await fetchSitePage(page)) || [];
@@ -988,7 +1076,8 @@ function leanPost(post) {
 }
 
 export function dedupePosts(posts) {
-  var seen = {};
+  if (!Array.isArray(posts)) return [];
+  var seen = Object.create(null);
   var out = [];
   for (var i = 0; i < posts.length; i++) {
     var p = posts[i];
@@ -1006,35 +1095,43 @@ export async function dedupeAcrossPages(kvStore, key, posts, page) {
   if (!kvStore || typeof kvStore.get !== "function" || typeof kvStore.set !== "function") {
     return clean;
   }
-  var pNum = Math.max(1, page || 1);
-  var storeKey = "seenPageLinksV1:" + key;
+  var pNum = safePageNum(page);
+  var storeKey = safeKvKey("seenPageLinksV1:", String(key || "").trim().toLowerCase(), 210);
   var now = Date.now();
   try {
     if (pNum === 1) {
-      var keys1 = clean.map(function (x) { return normalizeLink(x.link); }).filter(Boolean);
-      await kvSetJson(kvStore, storeKey, { keys: keys1.slice(-2500), ts: now });
+      // Do not wipe saved page-1 history when page 1 returned empty (e.g. challenge/error).
+      if (clean.length > 0) {
+        var hashes1 = clean
+          .map(function (x) { return normalizeLink(x.link); })
+          .filter(Boolean)
+          .map(fnv1aHex);
+        await kvSetJson(kvStore, storeKey, { hashes: hashes1.slice(-5000), ts: now });
+      }
       return clean;
     }
     var saved = await kvGetJson(kvStore, storeKey);
-    var prevKeys = saved && Array.isArray(saved.keys) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS
-      ? saved.keys
+    var prevHashes = saved && Array.isArray(saved.hashes) && saved.ts && now - saved.ts < CAT_POOL_TTL_MS
+      ? saved.hashes
       : [];
-    var seenMap = {};
-    for (var i = 0; i < prevKeys.length; i++) {
-      seenMap[prevKeys[i]] = true;
+    var seenMap = Object.create(null);
+    for (var i = 0; i < prevHashes.length; i++) {
+      seenMap[prevHashes[i]] = true;
     }
     var fresh = [];
-    var newKeys = prevKeys.slice();
+    var newHashes = prevHashes.slice();
     for (var j = 0; j < clean.length; j++) {
       var item = clean[j];
       var k = normalizeLink(item.link);
-      if (!k || seenMap[k]) continue;
-      seenMap[k] = true;
-      newKeys.push(k);
+      if (!k) continue;
+      var kh = fnv1aHex(k);
+      if (seenMap[kh]) continue;
+      seenMap[kh] = true;
+      newHashes.push(kh);
       fresh.push(item);
     }
     if (fresh.length > 0) {
-      await kvSetJson(kvStore, storeKey, { keys: newKeys.slice(-2500), ts: now });
+      await kvSetJson(kvStore, storeKey, { hashes: newHashes.slice(-5000), ts: now });
     }
     return fresh;
   } catch (e) {
@@ -1042,15 +1139,10 @@ export async function dedupeAcrossPages(kvStore, key, posts, page) {
   }
 }
 
-// Drop videos under 2 minutes. Duration unknown (_dur 0 — the card had
-// no duration element) means KEEP: the user wants nothing missed, and
-// an unknown duration is not proof the video is short. (Rule34Video
-// already drops <120s while parsing, so this is a no-op there; XVideos
-// needs it here.)
 function parsePostDurationSeconds(p) {
   if (!p) return 0;
   if (typeof p._dur === "number" && p._dur > 0) return p._dur;
-  var text = String(p.tag || p.cornerTag || "");
+  var text = [p.tag, p.cornerTag].filter(Boolean).join(" ");
   if (!text) return 0;
   var hms = text.match(/\b(\d+):(\d{1,2}):(\d{2})\b/);
   if (hms) {
@@ -1061,7 +1153,7 @@ function parsePostDurationSeconds(p) {
     return parseInt(ms[1], 10) * 60 + parseInt(ms[2], 10);
   }
   var total = 0;
-  var h = text.match(/(\d+)\s*h/i);
+  var h = text.match(/(\d+)\s*(?:h|hr|hrs|hour|hours)\b/i);
   var m = text.match(/(\d+)\s*min/i);
   var s = text.match(/(\d+)\s*sec/i);
   if (h) total += parseInt(h[1], 10) * 3600;
@@ -1071,7 +1163,8 @@ function parsePostDurationSeconds(p) {
 }
 
 export function keepLongEnough(posts) {
-  return (posts || []).filter(function (p) {
+  return (Array.isArray(posts) ? posts : []).filter(function (p) {
+    if (!p) return false;
     var d = parsePostDurationSeconds(p);
     return d === 0 || d >= 120;
   });
@@ -1091,22 +1184,24 @@ export function keepLongEnough(posts) {
 // titles rarely name the relation (Rule34Video titles almost never
 // do — the relation lives in the tags, which cards never carry).
 export function bucketize(pool, categoryHits) {
-  var buckets = {};
+  var buckets = Object.create(null);
+  var bucketSets = Object.create(null);
   for (var i = 0; i < CATEGORY_TERMS.length; i++) {
     buckets[CATEGORY_TERMS[i].filter] = [];
+    bucketSets[CATEGORY_TERMS[i].filter] = Object.create(null);
   }
-  var poolKeys = {};
+  var poolKeys = Object.create(null);
   for (var p = 0; p < pool.length; p++) {
     poolKeys[normalizeLink(pool[p].link)] = p;
   }
-  // Source (2) first: site-index ground truth.
   if (categoryHits) {
     for (var f in categoryHits) {
-      if (!buckets[f]) continue;
+      if (!Object.prototype.hasOwnProperty.call(categoryHits, f) || !buckets[f]) continue;
       var hits = categoryHits[f] || [];
       for (var h = 0; h < hits.length; h++) {
         var idx = poolKeys[normalizeLink(hits[h].link)];
-        if (idx !== undefined && buckets[f].indexOf(idx) === -1) {
+        if (idx !== undefined && !bucketSets[f][idx]) {
+          bucketSets[f][idx] = true;
           buckets[f].push(idx);
         }
       }

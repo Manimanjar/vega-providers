@@ -1,15 +1,22 @@
 import { ProviderContext, SettingsField } from "../types";
-import { getBaseUrl } from "./domain";
+import { buildDesktopHeaders, raceWithTimeout } from "../http";
+import { getBaseUrl, resetLearnedDomain } from "./domain";
 
 "use strict";
 
 const CHECK_TIMEOUT_MS = 8000;
+const MAX_CHECK_ATTEMPTS = 2;
 
 function normalizeCookie(raw: any): string {
   return String(raw || "")
     .replace(/^cookie\s*:\s*/i, "")
     .replace(/[\r\n\t]+/g, " ")
     .trim();
+}
+
+function isNonRetryableStatus(err: any): boolean {
+  const status = err && err.response && err.response.status;
+  return status === 403 || status === 404 || status === 429;
 }
 
 // The session cookie the user pasted in the settings (kvStore key
@@ -19,7 +26,7 @@ async function getSessionCookie(kvStore: any): Promise<string> {
     try {
       const v = await kvStore.get("sessionCookie");
       return normalizeCookie(v);
-    } catch (e) {}
+    } catch {}
   }
   return "";
 }
@@ -28,12 +35,12 @@ function extractLoggedInUser(html: string): { loggedIn: boolean; username: strin
   const userStart = html.indexOf('"user":{"modelName":"userModel"');
   if (userStart < 0) return { loggedIn: false, username: "" };
 
-  const window = html.slice(userStart, userStart + 900);
-  const idMatch = window.match(/"id"\s*:\s*(\d+)/);
+  const windowSlice = html.slice(userStart, userStart + 900);
+  const idMatch = windowSlice.match(/"id"\s*:\s*(\d+)/);
   const id = idMatch ? Number(idMatch[1]) : 0;
-  const isRetired = /"retired"\s*:\s*true/i.test(window);
-  const isGuest = /"isGuest"\s*:\s*true/i.test(window);
-  const nameMatch = window.match(/"name"\s*:\s*"([^"]+)"/);
+  const isRetired = /"retired"\s*:\s*true/i.test(windowSlice);
+  const isGuest = /"isGuest"\s*:\s*true/i.test(windowSlice);
+  const nameMatch = windowSlice.match(/"name"\s*:\s*"([^"]+)"/);
   const username = nameMatch ? nameMatch[1].trim() : "";
 
   if (!id || id <= 0 || isRetired || isGuest || !username || /^guest$/i.test(username)) {
@@ -49,6 +56,7 @@ function extractLoggedInUser(html: string): { loggedIn: boolean; username: strin
  */
 async function checkSession(
   axios: any,
+  commonHeaders: Record<string, string> | undefined,
   baseUrl: string,
   cookieHeader: string
 ): Promise<{
@@ -56,26 +64,34 @@ async function checkSession(
   username: string;
   reason: string;
 }> {
-  const headers: Record<string, string> = {
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+  const headers = buildDesktopHeaders(commonHeaders, {
     Accept:
       "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     Referer: `${baseUrl}/`,
     Cookie: cookieHeader,
-  };
+  });
 
   let sawShell = false;
-  for (let attempt = 1; attempt <= 3; attempt++) {
+  for (let attempt = 1; attempt <= MAX_CHECK_ATTEMPTS; attempt++) {
     let html = "";
     try {
-      const res = await axios.get(`${baseUrl}/my/subscriptions`, {
-        headers,
-        timeout: CHECK_TIMEOUT_MS,
-        maxRedirects: 5,
-      });
+      const res = await raceWithTimeout<any>(
+        axios.get(`${baseUrl}/my/subscriptions`, {
+          headers,
+          timeout: CHECK_TIMEOUT_MS,
+          maxRedirects: 5,
+        }),
+        CHECK_TIMEOUT_MS
+      );
       html = res && typeof res.data === "string" ? res.data : "";
-    } catch (e) {
+    } catch (err) {
+      if (isNonRetryableStatus(err)) {
+        return {
+          state: "unknown",
+          username: "",
+          reason: "the site rejected the login check",
+        };
+      }
       return {
         state: "unknown",
         username: "",
@@ -88,7 +104,11 @@ async function checkSession(
       return { state: "working", username: userInfo.username, reason: "" };
     }
 
-    if (html.includes("window.initials") || html.includes("videoThumbProps") || html.length > 80000) {
+    if (
+      html.includes("window.initials") ||
+      html.includes("videoThumbProps") ||
+      html.length > 80000
+    ) {
       return {
         state: "logged-out",
         username: "",
@@ -96,8 +116,8 @@ async function checkSession(
       };
     }
     sawShell = true;
-    if (attempt < 3) {
-      await new Promise((r) => setTimeout(r, 700 * attempt));
+    if (attempt < MAX_CHECK_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 700));
     }
   }
 
@@ -115,7 +135,7 @@ export const getSettingsSchema = async function ({
 }: {
   providerContext: ProviderContext;
 }): Promise<SettingsField[]> {
-  const { axios, kvStore } = providerContext;
+  const { axios, kvStore, commonHeaders } = providerContext || ({} as any);
 
   // --- Live cookie status line (shown at the top of the cookie field) ---
   // Never throws: any failure degrades to a "could not check" status.
@@ -125,9 +145,11 @@ export const getSettingsSchema = async function ({
     if (!cookieHeader) {
       statusLine =
         "Status: Not logged in — guest mode. The provider works without a cookie, but My Subscriptions will be empty. Paste a working session cookie below to log in as an account.";
+    } else if (!axios) {
+      statusLine = "Status: Could not check right now (HTTP client unavailable).";
     } else {
       const baseUrl = await getBaseUrl(kvStore, axios);
-      const result = await checkSession(axios, baseUrl, cookieHeader);
+      const result = await checkSession(axios, commonHeaders, baseUrl, cookieHeader);
       if (result.state === "working") {
         statusLine = result.username
           ? `Status: Working — logged in as ${result.username}. My Subscriptions will show videos.`
@@ -138,9 +160,8 @@ export const getSettingsSchema = async function ({
         statusLine = `Status: Could not check right now (${result.reason}).`;
       }
     }
-  } catch (e) {
-    statusLine =
-      "Status: Could not check right now.";
+  } catch {
+    statusLine = "Status: Could not check right now.";
   }
 
   return [
@@ -149,7 +170,7 @@ export const getSettingsSchema = async function ({
       type: "text",
       label: "Custom Domain / Mirror",
       description:
-        "Default: https://xhamster.com. Override if blocked by your ISP (e.g. https://xhamster.one).",
+        "Default: https://xhamster.com. Only use a valid HTTPS XHamster mirror (*.xhamster.com or *.xhamster.desi) that serves window.initials data. Avoid lookalike domains.",
       placeholder: "https://xhamster.com",
       defaultValue: "https://xhamster.com",
     },
@@ -169,5 +190,29 @@ export const getSettingsSchema = async function ({
       placeholder: "_cfg=your_session_cookie; UID=your_user_id",
       defaultValue: "",
     },
+    {
+      key: "resetDomain",
+      type: "button",
+      label: "Reset Learned Domain / Cache",
+      actionLabel: "Reset",
+      description:
+        "Clears the auto-learned domain and cached mirror URL so XHamster reverts to its default domain.",
+      destructive: true,
+    },
   ];
+};
+
+export const onSettingsAction = async function ({
+  key,
+  providerContext,
+}: {
+  key: string;
+  providerContext: ProviderContext;
+}): Promise<{ ok: boolean; message?: string }> {
+  const { kvStore } = providerContext || ({} as any);
+  if (key === "resetDomain") {
+    await resetLearnedDomain(kvStore);
+    return { ok: true, message: "Learned domain and cache cleared." };
+  }
+  return { ok: false, message: "Unknown action." };
 };

@@ -1,11 +1,18 @@
 import { Info, ProviderContext } from "../types";
 import { parsePartTitle, fetchSeriesParts, isExplicitSeriesTitle } from "../series";
+import {
+  buildDesktopHeaders,
+  raceWithTimeout,
+  isAbortError,
+  normalizeValidOrigin,
+  normalizeSafeHttpUrl,
+  extractFinalUrl,
+  decodeHtmlEntities,
+} from "../http";
 
 const DEFAULT_BASE_URL = "https://rule34video.com";
 const RELAY_BASE = "https://vega-tv.vercel.app";
-const HTTP_ORIGIN_RE = /^https?:\/\//i;
-const CHROME_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const R34_HOST_RE = /(?:^|\.)rule34video\./i;
 let memoryCache = { data: null as any, expiresAt: 0 };
 
 function isDdosChallengeHtml(html: string): boolean {
@@ -26,64 +33,6 @@ function buildProxyUrl(targetUrl: string, baseUrl: string): string {
   );
 }
 
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ",
-  ndash: "\u2013", mdash: "\u2014", lsquo: "\u2018", rsquo: "\u2019",
-  ldquo: "\u201c", rdquo: "\u201d", hellip: "\u2026", copy: "\u00a9",
-  reg: "\u00ae", trade: "\u2122", times: "\u00d7", divide: "\u00f7",
-  deg: "\u00b0", middot: "\u00b7", bull: "\u2022", iexcl: "\u00a1",
-  iquest: "\u00bf", cent: "\u00a2", pound: "\u00a3", yen: "\u00a5",
-  euro: "\u20ac", laquo: "\u00ab", raquo: "\u00bb",
-  larr: "\u2190", uarr: "\u2191", rarr: "\u2192", darr: "\u2193",
-  harr: "\u2194", hearts: "\u2665", spades: "\u2660", clubs: "\u2663",
-  diams: "\u2666",
-  Agrave: "\u00c0", Aacute: "\u00c1", Acirc: "\u00c2", Atilde: "\u00c3",
-  Auml: "\u00c4", Aring: "\u00c5", AElig: "\u00c6", Ccedil: "\u00c7",
-  Egrave: "\u00c8", Eacute: "\u00c9", Ecirc: "\u00ca", Euml: "\u00cb",
-  Igrave: "\u00cc", Iacute: "\u00cd", Icirc: "\u00ce", Iuml: "\u00cf",
-  ETH: "\u00d0", Ntilde: "\u00d1", Ograve: "\u00d2", Oacute: "\u00d3",
-  Ocirc: "\u00d4", Otilde: "\u00d5", Ouml: "\u00d6", Oslash: "\u00d8",
-  Ugrave: "\u00d9", Uacute: "\u00da", Ucirc: "\u00db", Uuml: "\u00dc",
-  Yacute: "\u00dd", THORN: "\u00de", szlig: "\u00df",
-  agrave: "\u00e0", aacute: "\u00e1", acirc: "\u00e2", atilde: "\u00e3",
-  auml: "\u00e4", aring: "\u00e5", aelig: "\u00e6", ccedil: "\u00e7",
-  egrave: "\u00e8", eacute: "\u00e9", ecirc: "\u00ea", euml: "\u00eb",
-  igrave: "\u00ec", iacute: "\u00ed", icirc: "\u00ee", iuml: "\u00ef",
-  eth: "\u00f0", ntilde: "\u00f1", ograve: "\u00f2", oacute: "\u00f3",
-  ocirc: "\u00f4", otilde: "\u00f5", ouml: "\u00f6", oslash: "\u00f8",
-  ugrave: "\u00f9", uacute: "\u00fa", ucirc: "\u00fb", uuml: "\u00fc",
-  yacute: "\u00fd", thorn: "\u00fe", yuml: "\u00ff",
-};
-
-function decodeHtmlEntities(input: any): string {
-  let s = String(input == null ? "" : input);
-  if (s.indexOf("&") === -1) return s;
-  for (let pass = 0; pass < 2; pass++) {
-    const next = s.replace(/&(#x[0-9a-f]+|#\d+|[a-zA-Z]+);/g, (full, ent) => {
-      if (ent.charAt(0) === "#") {
-        const cp =
-          ent.charAt(1) === "x" || ent.charAt(1) === "X"
-            ? parseInt(ent.slice(2), 16)
-            : parseInt(ent.slice(1), 10);
-        if (!isNaN(cp) && cp > 0 && cp <= 0x10ffff) {
-          try {
-            return String.fromCodePoint(cp);
-          } catch (e) {
-            return full;
-          }
-        }
-        return full;
-      }
-      return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, ent)
-        ? NAMED_ENTITIES[ent]
-        : full;
-    });
-    if (next === s) break;
-    s = next;
-  }
-  return s;
-}
-
 // "... - Rule34video.com" left a dangling ".com" behind the old
 // /- Rule34Video/i strip (the site title has the TLD attached).
 function cleanSiteTitle(t: string): string {
@@ -92,17 +41,15 @@ function cleanSiteTitle(t: string): string {
 
 function normalizeUrl(raw: string, baseUrl: string): string {
   const s = decodeHtmlEntities(raw).trim().replace(/\\\//g, "/");
-  if (!s || s === "#" || /^javascript:/i.test(s) || /^data:/i.test(s)) return "";
-  if (HTTP_ORIGIN_RE.test(s)) return s;
-  if (s.startsWith("//")) return "https:" + s;
-  return `${baseUrl.replace(/\/+$/, "")}${s.startsWith("/") ? "" : "/"}${s}`;
+  if (!s || s === "#") return "";
+  return normalizeSafeHttpUrl(s, baseUrl);
 }
 
-function upgradeImage(raw: string, baseUrl: string): string {
+function normalizeThumbUrl(raw: string, baseUrl: string): string {
   const u = normalizeUrl(raw, baseUrl);
   if (!u) return "";
-  if (u.includes("/contents/videos_screenshots/")) {
-    return u.replace(/\/\d+x\d+\/\d+\.jpg$/i, "/preview.jpg");
+  if (/^http:\/\//i.test(u)) {
+    return "https://" + u.slice(7);
   }
   return u;
 }
@@ -112,8 +59,8 @@ async function getBase(kvStore: any): Promise<string> {
     try {
       const custom = await kvStore.get("baseUrlOverride");
       if (custom && typeof custom === "string") {
-        const cleanCustom = custom.trim().replace(/\/+$/, "");
-        if (cleanCustom && HTTP_ORIGIN_RE.test(cleanCustom) && cleanCustom !== DEFAULT_BASE_URL) {
+        const cleanCustom = normalizeValidOrigin(custom);
+        if (cleanCustom && cleanCustom.indexOf("vega-tv.vercel.app") === -1) {
           return cleanCustom;
         }
       }
@@ -123,8 +70,9 @@ async function getBase(kvStore: any): Promise<string> {
   const now = Date.now();
   if (memoryCache.data && now < memoryCache.expiresAt) {
     const cachedEntry = memoryCache.data["rule34video"];
-    if (cachedEntry && cachedEntry.url && HTTP_ORIGIN_RE.test(String(cachedEntry.url))) {
-      return String(cachedEntry.url).trim().replace(/\/+$/, "");
+    const valid = cachedEntry && normalizeValidOrigin(String(cachedEntry.url || ""));
+    if (valid && valid.indexOf("vega-tv.vercel.app") === -1) {
+      return valid;
     }
   }
 
@@ -133,20 +81,17 @@ async function getBase(kvStore: any): Promise<string> {
       const cachedRaw = await kvStore.get("rule34video_baseUrlCacheV1");
       if (cachedRaw) {
         const cached = typeof cachedRaw === "string" ? JSON.parse(cachedRaw) : cachedRaw;
-        if (cached && cached.url && HTTP_ORIGIN_RE.test(String(cached.url)) && cached.expiresAt > now) {
-          return String(cached.url).trim().replace(/\/+$/, "");
+        const valid = cached && cached.expiresAt > now ? normalizeValidOrigin(String(cached.url || "")) : "";
+        if (valid && valid.indexOf("vega-tv.vercel.app") === -1) {
+          return valid;
         }
       }
     } catch (e) {}
     try {
       const learned = await kvStore.get("rule34video_learnedDomain");
-      if (
-        learned &&
-        typeof learned === "string" &&
-        /^https:\/\//i.test(learned.trim()) &&
-        learned.indexOf("vega-tv.vercel.app") === -1
-      ) {
-        return learned.trim().replace(/\/+$/, "");
+      const validLearned = normalizeValidOrigin(learned, { allowedHostRe: R34_HOST_RE });
+      if (validLearned && validLearned.indexOf("vega-tv.vercel.app") === -1) {
+        return validLearned;
       }
     } catch (e) {}
   }
@@ -154,49 +99,64 @@ async function getBase(kvStore: any): Promise<string> {
   return DEFAULT_BASE_URL;
 }
 
-function updateLearnedDomain(res: any, baseUrl: string, kvStore: any): void {
+async function updateLearnedDomain(res: any, baseUrl: string, kvStore: any): Promise<void> {
   try {
     const body = res && typeof res.data === "string" ? res.data : "";
-    if (!body || !/item\s+thumb|data-video-card-id|flashvars|rule34video/i.test(body)) return;
-    const finalUrl =
-      (res && res.request && (res.request.responseURL || (res.request.res && res.request.res.responseUrl))) ||
-      (res && res.config && res.config.url);
-    if (finalUrl && typeof finalUrl === "string" && /^https:\/\//i.test(finalUrl)) {
-      const origin = new URL(finalUrl).origin;
-      if (
-        origin &&
-        /^https:\/\//i.test(origin) &&
-        origin !== baseUrl &&
-        origin.indexOf("vega-tv.vercel.app") === -1 &&
-        kvStore &&
-        typeof kvStore.set === "function"
-      ) {
-        Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(() => {});
-      }
+    if (!body || !/item\s+thumb|data-video-card-id|flashvars/i.test(body)) return;
+    const finalUrl = extractFinalUrl(res, "");
+    if (!finalUrl) return;
+    const origin = normalizeValidOrigin(finalUrl, { allowedHostRe: R34_HOST_RE });
+    if (
+      origin &&
+      origin !== baseUrl &&
+      origin.indexOf("vega-tv.vercel.app") === -1 &&
+      kvStore &&
+      typeof kvStore.set === "function"
+    ) {
+      await Promise.resolve(kvStore.set("rule34video_learnedDomain", origin)).catch(() => {});
     }
   } catch (e) {}
 }
 
+function matchQualityRank(text: string): number {
+  if (!text) return 0;
+  if (/(?:^|[^0-9a-z])(?:2160p?|4k)(?:[^0-9a-z]|$)/i.test(text) || /_2160\./i.test(text) || /_4k\b/i.test(text)) return 2160;
+  if (/(?:^|[^0-9a-z])(?:1440p?|2k)(?:[^0-9a-z]|$)/i.test(text) || /_1440\./i.test(text)) return 1440;
+  if (/(?:^|[^0-9a-z])1080p?(?:[^0-9a-z]|$)/i.test(text) || /_1080\./i.test(text)) return 1080;
+  if (/(?:^|[^0-9a-z])720p?(?:[^0-9a-z]|$)/i.test(text) || /_720\./i.test(text)) return 720;
+  if (/(?:^|[^0-9a-z])480p?(?:[^0-9a-z]|$)/i.test(text) || /_480\./i.test(text)) return 480;
+  if (/(?:^|[^0-9a-z])360p?(?:[^0-9a-z]|$)/i.test(text) || /_360\./i.test(text)) return 360;
+  return 0;
+}
+
+function sanitizeUrlForQuality(rawUrl: string): string {
+  const s = String(rawUrl || "").toLowerCase();
+  let pathname = "";
+  try {
+    pathname = new URL(s).pathname;
+  } catch (e) {
+    pathname = s.split("?")[0].split("#")[0];
+  }
+  return pathname.replace(/\/\d{5,}(?=\/|$)/g, "/");
+}
+
 function detectQualityFromPlayer(html: string, $: any): string {
   const candidates: string[] = [];
-  for (const m of html.matchAll(/(video_(?:alt_)?url\d*_text):\s*['"]([^'"]+)['"]/g)) {
-    candidates.push(String(m[2] || "").toLowerCase());
+  for (const m of html.matchAll(/["']?\bvideo_(?:alt_)?url\d*_text\b["']?\s*:\s*['"]([^'"]+)['"]/g)) {
+    candidates.push(String(m[1] || "").toLowerCase());
   }
-  for (const m of html.matchAll(/(video_(?:alt_)?url\d*):\s*['"](https?:\/\/[^'"]+)['"]/g)) {
-    candidates.push(String(m[2] || "").toLowerCase());
+  for (const m of html.matchAll(/["']?\bvideo_(?:alt_)?url\d*\b["']?\s*:\s*['"](https?:\/\/[^'"]+)['"]/g)) {
+    candidates.push(sanitizeUrlForQuality(m[1]));
   }
   $("a.tag_item_download, a[href*='download=true']").each((_: any, el: any) => {
-    const href = String($(el).attr("href") || "").toLowerCase();
+    const href = String($(el).attr("href") || "");
     const txt = String($(el).text() || "").toLowerCase();
-    candidates.push(txt, href);
+    candidates.push(txt, sanitizeUrlForQuality(href));
   });
   let best = 0;
   for (const c of candidates) {
-    if (c.includes("2160") || /\b4k\b/.test(c) || c.includes("_4k")) best = Math.max(best, 2160);
-    else if (c.includes("1080")) best = Math.max(best, 1080);
-    else if (c.includes("720")) best = Math.max(best, 720);
-    else if (c.includes("480")) best = Math.max(best, 480);
-    else if (c.includes("360")) best = Math.max(best, 360);
+    const rank = matchQualityRank(c);
+    if (rank > best) best = rank;
   }
   return best > 0 ? best + "p" : "720p";
 }
@@ -251,28 +211,33 @@ export const getMeta = async function (params: {
           ? "Collection"
           : "Videos")
     );
-    const firstImage = upgradeImage(storedAlbum.image || "", baseUrl) || `${baseUrl}/apple-touch-icon.png`;
-    return {
-      title: decodeHtmlEntities(storedAlbum.title || label),
-      synopsis: `${label} album — ${storedAlbum.items.length} videos.`,
-      image: firstImage,
-      poster: firstImage,
-      imdbId: "",
-      type: "series",
-      tags: [],
-      rating: "8.5/10",
-      webUrl: url,
-      linkList: [
-        {
-          title: label,
-          directLinks: storedAlbum.items.map((item: any) => ({
-            title: decodeHtmlEntities(item.title),
-            link: normalizeUrl(item.link, baseUrl) || item.link,
-            type: "movie",
-          })),
-        },
-      ],
-    };
+    const validItems = storedAlbum.items.filter((item: any) => item && item.link);
+    if (validItems.length >= 2) {
+      const firstImage =
+        normalizeThumbUrl(storedAlbum.image || "", baseUrl) ||
+        `${baseUrl}/apple-touch-icon.png`;
+      return {
+        title: decodeHtmlEntities(storedAlbum.title || label),
+        synopsis: `${label} album — ${validItems.length} videos.`,
+        image: firstImage,
+        poster: firstImage,
+        imdbId: "",
+        type: "series",
+        tags: [],
+        rating: "8.5/10",
+        webUrl: url,
+        linkList: [
+          {
+            title: label,
+            directLinks: validItems.map((item: any) => ({
+              title: decodeHtmlEntities(item.title || "Video"),
+              link: normalizeUrl(item.link, baseUrl) || item.link,
+              type: "movie",
+            })),
+          },
+        ],
+      };
+    }
   }
 
   if (signal && signal.aborted) {
@@ -280,44 +245,49 @@ export const getMeta = async function (params: {
   }
 
   try {
-    const reqHeaders = {
-      ...(commonHeaders || {}),
-      "User-Agent": CHROME_UA,
+    const reqHeaders = buildDesktopHeaders(commonHeaders, {
       Accept:
         "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
       "Accept-Language": "en-US,en;q=0.9",
       "Upgrade-Insecure-Requests": "1",
       Referer: baseUrl + "/",
-    };
+    });
     let res: any = null;
     let html = "";
     let needProxy = false;
     let directErr: any = null;
     try {
-      res = await axios.get(url, {
-        headers: reqHeaders,
-        signal,
-        timeout: 12000,
-        maxRedirects: 5,
-      });
+      res = await raceWithTimeout(
+        axios.get(url, {
+          headers: reqHeaders,
+          signal,
+          timeout: 12000,
+          maxRedirects: 5,
+        }),
+        10000,
+        signal
+      );
       html = res && typeof res.data === "string" ? res.data : "";
       if (isDdosChallengeHtml(html)) needProxy = true;
     } catch (eDirect: any) {
       directErr = eDirect;
       const st = eDirect && eDirect.response && eDirect.response.status;
-      if (st === 404 || st === 410 || (signal && signal.aborted)) throw eDirect;
-      if (eDirect && (eDirect.name === "AbortError" || eDirect.code === "ERR_CANCELED")) throw eDirect;
+      if (st === 404 || st === 410 || isAbortError(eDirect, signal)) throw eDirect;
       if (st === 403 || st === 503) needProxy = true;
       else throw eDirect;
     }
 
     if (needProxy && !(signal && signal.aborted)) {
       try {
-        const pRes = await axios.get(buildProxyUrl(url, baseUrl), {
-          signal,
-          timeout: 12000,
-          maxRedirects: 3,
-        });
+        const pRes = await raceWithTimeout(
+          axios.get(buildProxyUrl(url, baseUrl), {
+            signal,
+            timeout: 12000,
+            maxRedirects: 3,
+          }),
+          10000,
+          signal
+        );
         const pHtml = pRes && typeof pRes.data === "string" ? pRes.data : "";
         if (pHtml && !isDdosChallengeHtml(pHtml)) {
           res = pRes;
@@ -330,7 +300,7 @@ export const getMeta = async function (params: {
     }
 
     if (directErr) throw directErr;
-    updateLearnedDomain(res, baseUrl, kvStore);
+    await updateLearnedDomain(res, baseUrl, kvStore);
 
     if (!html || isDdosChallengeHtml(html)) {
       return { title: "Rule34Video", type: "movie", linkList: [] };
@@ -340,6 +310,7 @@ export const getMeta = async function (params: {
     if (url.includes("/tags/") || url.includes("/categories/")) {
       const directLinks: { title: string; link: string; type: "movie" }[] = [];
       const seenIds = new Set<string>();
+      let firstImage = "";
       $(".item.thumb, [data-video-card-id]").each((_: any, element: any) => {
         const $el = $(element);
         const linkEl = $el.find("a.th, a[href*='/video/']").first();
@@ -349,10 +320,12 @@ export const getMeta = async function (params: {
             $el.find("img.thumb").attr("alt") ||
             linkEl.text() ||
             ""
-        ).trim();
+        )
+          .replace(/\s+/g, " ")
+          .trim();
 
         if (!rawHref || !rawTitle) return;
-        if (/^advertisement$/i.test(rawTitle) || !/\/video\/\d+/i.test(rawHref)) return;
+        if (/^advertisement$/i.test(rawTitle) || /\/d\.php\?/i.test(rawHref) || !/\/video\/\d+/i.test(rawHref)) return;
         const idM = rawHref.match(/\/video\/(\d+)/i);
         const vid = idM ? idM[1] : rawHref;
         if (seenIds.has(vid)) return;
@@ -360,6 +333,25 @@ export const getMeta = async function (params: {
 
         const abs = normalizeUrl(rawHref, baseUrl);
         if (!abs) return;
+
+        if (!firstImage) {
+          const imgEl = $el.find("img.thumb, img").first();
+          const imgCandidates = [
+            imgEl.attr("data-rd-src"),
+            imgEl.attr("data-original"),
+            imgEl.attr("data-src"),
+            imgEl.attr("src"),
+            imgEl.attr("data-rd-jpg"),
+          ];
+          for (const c of imgCandidates) {
+            const normImg = normalizeThumbUrl(c || "", baseUrl);
+            if (normImg) {
+              firstImage = normImg;
+              break;
+            }
+          }
+        }
+
         directLinks.push({
           title: rawTitle,
           link: abs,
@@ -375,21 +367,6 @@ export const getMeta = async function (params: {
         .replace(/\s+/g, " ")
         .trim();
 
-      const rawFirst = $(".item.thumb img").first();
-      const firstCandidates = [
-        rawFirst.attr("data-rd-src"),
-        rawFirst.attr("data-original"),
-        rawFirst.attr("src"),
-        rawFirst.attr("data-rd-jpg"),
-      ];
-      let firstImage = "";
-      for (const c of firstCandidates) {
-        const up = upgradeImage(c || "", baseUrl);
-        if (up) {
-          firstImage = up;
-          break;
-        }
-      }
       if (!firstImage) firstImage = `${baseUrl}/apple-touch-icon.png`;
 
       return {
@@ -412,11 +389,25 @@ export const getMeta = async function (params: {
       };
     }
 
-    const noPlayerMsg = $(".no-player .message").first().text().replace(/\s+/g, " ").trim();
-    if (noPlayerMsg && !/video_(?:alt_)?url\d*\s*:/i.test(html)) {
+    const title = (
+      decodeHtmlEntities($("h1").first().text()) ||
+      decodeHtmlEntities($("meta[property='og:title']").attr("content")) ||
+      cleanSiteTitle($("title").text()) ||
+      "Video"
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const noPlayerEl = $(".no-player").first();
+    const noPlayerMsg = (
+      noPlayerEl.find(".message").first().text() || noPlayerEl.text() || ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    if (noPlayerEl.length > 0 && !/["']?\bvideo_(?:alt_)?url\d*\b["']?\s*:/i.test(html)) {
       return {
-        title: "Unavailable",
-        synopsis: noPlayerMsg,
+        title: title !== "Video" ? title : "Unavailable",
+        synopsis: noPlayerMsg || "This video is currently unavailable.",
         image: "",
         poster: "",
         imdbId: "",
@@ -429,23 +420,14 @@ export const getMeta = async function (params: {
       };
     }
 
-    const title = (
-      decodeHtmlEntities($("h1").first().text()) ||
-      decodeHtmlEntities($("meta[property='og:title']").attr("content")) ||
-      cleanSiteTitle($("title").text()) ||
-      "Video"
-    )
-      .replace(/\s+/g, " ")
-      .trim();
-
     const thumbMatch = html.match(/"thumbnailUrl"\s*:\s*"([^"]+)"/i);
-    let image = upgradeImage((thumbMatch && thumbMatch[1]) || "", baseUrl);
+    let image = normalizeThumbUrl((thumbMatch && thumbMatch[1]) || "", baseUrl);
     if (!image) {
       const idMatch = url.match(/\/video\/(\d+)/);
       if (idMatch) {
         const vid = parseInt(idMatch[1], 10);
         const bucket = Math.floor(vid / 1000) * 1000;
-        image = `${baseUrl}/contents/videos_screenshots/${bucket}/${vid}/preview.jpg`;
+        image = `${baseUrl}/contents/videos_screenshots/${bucket}/${vid}/336x189/1.jpg`;
       }
     }
 
@@ -456,12 +438,12 @@ export const getMeta = async function (params: {
     const addTag = (raw: string) => {
       const t = decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
       const k = t.toLowerCase();
-      if (t && t !== "Tags" && !seenTagLower.has(k)) {
+      if (t && k !== "tags" && !seenTagLower.has(k)) {
         seenTagLower.add(k);
         tags.push(t);
       }
     };
-    const fvCatsM = html.match(/\bvideo_categories\s*:\s*['"]([^'"]+)['"]/i);
+    const fvCatsM = html.match(/["']?\bvideo_categories\b["']?\s*:\s*['"]([^'"]+)['"]/i);
     if (fvCatsM && fvCatsM[1]) {
       for (const c of fvCatsM[1].split(",")) addTag(c);
     }
@@ -473,7 +455,7 @@ export const getMeta = async function (params: {
     const durMatch = html.match(
       /"duration":\s*"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"/i
     );
-    if (durMatch) {
+    if (durMatch && (durMatch[1] || durMatch[2] || durMatch[3])) {
       const h = parseInt(durMatch[1] || "0", 10);
       const m = parseInt(durMatch[2] || "0", 10);
       const s = parseInt(durMatch[3] || "0", 10);
@@ -495,7 +477,7 @@ export const getMeta = async function (params: {
     if (parsed && parsed.partNum != null && isExplicitSeriesTitle(title) && !(signal && signal.aborted)) {
       let seriesParts: any[] = [];
       try {
-        seriesParts = await Promise.race([
+        seriesParts = await raceWithTimeout(
           fetchSeriesParts({
             axios,
             cheerio,
@@ -505,13 +487,15 @@ export const getMeta = async function (params: {
             commonHeaders,
             signal,
           }),
-          new Promise<any[]>((resolve) => setTimeout(() => resolve([]), 1500)),
-        ]);
+          1500,
+          signal
+        );
       } catch (e) {
         seriesParts = [];
       }
       if (seriesParts.length >= 2) {
-        const firstImage = upgradeImage((seriesParts[0] && seriesParts[0].image) || "", baseUrl) || image;
+        const firstImage =
+          normalizeThumbUrl((seriesParts[0] && seriesParts[0].image) || "", baseUrl) || image;
         const seriesSynopsisParts = [
           parsed.base + " — " + seriesParts.length + " parts • " + quality + ".",
         ];
@@ -569,7 +553,7 @@ export const getMeta = async function (params: {
       ],
     };
   } catch (err: any) {
-    if ((signal && signal.aborted) || (err && (err.name === "AbortError" || err.code === "ERR_CANCELED"))) {
+    if (isAbortError(err, signal)) {
       return { title: "Rule34Video", type: "movie", linkList: [] };
     }
     const status = err && err.response && err.response.status;
@@ -590,26 +574,16 @@ export const getMeta = async function (params: {
     }
     return {
       title: "Rule34Video",
-      synopsis: "Watch video on Rule34Video.",
+      synopsis: "Unable to load video from Rule34Video.",
       image: "",
       poster: "",
       imdbId: "",
       type: "movie",
       tags: [],
       cast: [],
-      rating: "8.0/10",
-      linkList: [
-        {
-          title: "Stream Video",
-          directLinks: [
-            {
-              title: "Play",
-              link: url,
-              type: "movie",
-            },
-          ],
-        },
-      ],
+      rating: "0/10",
+      webUrl: url,
+      linkList: [],
     };
   }
 };

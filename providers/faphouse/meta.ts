@@ -1,16 +1,38 @@
 import { Info, ProviderContext } from "../types";
-import { getBaseUrl, recordRedirect } from "./domain";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  extractFinalUrl,
+  isAbortError,
+  raceWithTimeout,
+} from "../http";
+import { getBaseUrl, isSameOrigin, recordRedirect, rewriteToBase } from "./domain";
 import { upgradeFaphouseImageUrl } from "./posts";
 
 "use strict";
 
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const FALLBACK_ICON = "https://faphouse.com/favicon.ico";
+
+function normalizeCookie(raw: any): string {
+  return String(raw || "")
+    .replace(/^cookie\s*:\s*/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+}
+
+function buildCookieHeader(sessionCookie: string): string {
+  const parts: string[] = [];
+  if (!/(?:^|;\s*)siteMode=/i.test(sessionCookie)) parts.push("siteMode=desktop");
+  if (!/(?:^|;\s*)locale=/i.test(sessionCookie)) parts.push("locale=en");
+  if (sessionCookie) parts.push(sessionCookie);
+  return parts.join("; ");
+}
 
 function parseDurationSeconds(text: string): number {
   if (!text) return 0;
-  const parts = text.split(":").map((p) => parseInt(p, 10) || 0);
-  if (parts.length === 0) return 0;
+  const match = text.match(/\d+:\d{1,2}:\d{2}|\d+:\d{2}/);
+  if (!match) return 0;
+  const parts = match[0].split(":").map((p) => parseInt(p, 10) || 0);
   let s = 0;
   for (let i = 0; i < parts.length; i++) s = s * 60 + parts[i];
   return s;
@@ -25,48 +47,61 @@ export const getMeta = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, kvStore } = providerContext || ({} as any);
+  const { axios, cheerio, kvStore, commonHeaders } = providerContext || ({} as any);
   if (!axios || !cheerio || !link) {
     return { title: "FapHouse Video", type: "movie", linkList: [] };
   }
   let safeWebUrl = link || "";
 
   try {
+    if (signal && signal.aborted) {
+      return { title: "FapHouse Video", type: "movie", linkList: [] };
+    }
+
     const baseUrl = await getBaseUrl(kvStore, axios);
     let targetUrl = link;
     if (!targetUrl.startsWith("http")) {
       targetUrl = `${baseUrl}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+    } else {
+      targetUrl = rewriteToBase(targetUrl, baseUrl);
     }
     safeWebUrl = targetUrl;
 
-    const res = await axios.get(targetUrl, {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: `${baseUrl}/`,
-        Cookie: await (async () => {
-          let sc = "";
-          if (kvStore && typeof kvStore.get === "function") {
-            try {
-              sc = String((await kvStore.get("sessionCookie")) || "")
-                .replace(/^cookie\s*:\s*/i, "")
-                .replace(/[\r\n\t]+/g, " ")
-                .trim();
-            } catch (e) {}
-          }
-          return sc ? `siteMode=desktop; locale=en; ${sc}` : "siteMode=desktop; locale=en;";
-        })(),
-      },
-      signal,
-      timeout: 10000,
-      maxRedirects: 3,
-    });
-
-    if (res.request && res.request.responseURL) {
-      await recordRedirect(kvStore, targetUrl, res.request.responseURL);
+    let sessionCookie = "";
+    if (isSameOrigin(targetUrl, baseUrl) && kvStore && typeof kvStore.get === "function") {
+      try {
+        sessionCookie = normalizeCookie(await kvStore.get("sessionCookie"));
+      } catch {}
     }
 
-    const html = res.data || "";
+    const headers = buildDesktopHeaders(commonHeaders, {
+      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      Referer: `${baseUrl}/`,
+      ...(isSameOrigin(targetUrl, baseUrl)
+        ? { Cookie: buildCookieHeader(sessionCookie) }
+        : {}),
+    });
+
+    const res = await raceWithTimeout<any>(
+      axios.get(targetUrl, {
+        headers,
+        signal,
+        timeout: 10000,
+        maxRedirects: 3,
+      }),
+      10000,
+      signal
+    );
+
+    const finalUrl = extractFinalUrl(res, targetUrl);
+    if (finalUrl) {
+      await recordRedirect(kvStore, targetUrl, finalUrl);
+    }
+
+    const html = res && typeof res.data === "string" ? res.data : "";
+    if (!html) {
+      throw new Error("Empty HTML response");
+    }
     const $ = cheerio.load(html);
 
     // Title
@@ -75,22 +110,26 @@ export const getMeta = async function ({
       $("meta[property='og:title']").attr("content") ||
       $("title").text().trim() ||
       "FapHouse Video";
-    title = title.replace(/\s*\|\s*Faphouse.*$/i, "").trim();
+    title = decodeHtmlEntities(title).replace(/\s*\|\s*Faphouse.*$/i, "").trim();
 
-    // Poster / Image
-    let poster =
+    // Poster / Image (scope [data-poster-src] strictly to player container)
+    const posterAttr =
       $("meta[property='og:image']").attr("content") ||
       $("video#video-trailer").attr("poster") ||
-      $("[data-poster-src]").attr("data-poster-src") ||
+      $("video#video-trailer[data-poster-src]").attr("data-poster-src") ||
+      $(".video-player [data-poster-src], .player [data-poster-src], #player [data-poster-src]")
+        .first()
+        .attr("data-poster-src") ||
       $("img.t-i").first().attr("src") ||
       "";
-    poster = upgradeFaphouseImageUrl(poster);
+    const poster = upgradeFaphouseImageUrl(posterAttr);
 
     // Synopsis / Description
     let synopsis =
       $("meta[property='og:description']").attr("content") ||
       $("meta[name='description']").attr("content") ||
       "";
+    synopsis = decodeHtmlEntities(synopsis).trim();
     if (!synopsis) {
       synopsis = `Watch ${title} in HD on FapHouse.`;
     }
@@ -115,17 +154,21 @@ export const getMeta = async function ({
       }
     });
 
-    let durationSec = 600;
-    let views = 1500;
+    let durationSec = 0;
+    let hasDuration = false;
+    const views = 1500;
 
-    // Extract structured JSON if present
-    const vsMatch = html.match(/<script id="view-state-data"[^>]*>([\s\S]*?)<\/script>/i);
-    if (vsMatch) {
+    // Extract structured JSON if present (allow attributes before id and single/double quotes)
+    const vsMatch = html.match(
+      /<script\b[^>]*\bid=(["'])view-state-data\1[^>]*>([\s\S]*?)<\/script>/i
+    );
+    if (vsMatch && vsMatch[2]) {
       try {
-        const vs = JSON.parse(vsMatch[1]);
-        if (vs.video) {
+        const vs = JSON.parse(vsMatch[2]);
+        if (vs && typeof vs === "object" && vs.video && typeof vs.video === "object") {
           if (typeof vs.video.duration === "number" && vs.video.duration > 0) {
             durationSec = vs.video.duration;
+            hasDuration = true;
           }
           if (Array.isArray(vs.video.pornstarNames)) {
             vs.video.pornstarNames.forEach((n: string) => {
@@ -136,16 +179,23 @@ export const getMeta = async function ({
             cast.push(vs.video.studioName);
           }
         }
-      } catch (e) {}
+      } catch {}
     }
 
-    // Fallback duration parse from HTML
-    if (durationSec === 600) {
+    // Fallback duration parse from HTML only if structured JSON did not supply one
+    if (!hasDuration) {
       const durEl = $(".t-vi span, .video-info__duration").first().text().trim();
       if (durEl) {
         const parsed = parseDurationSeconds(durEl);
-        if (parsed > 0) durationSec = parsed;
+        if (parsed > 0) {
+          durationSec = parsed;
+          hasDuration = true;
+        }
       }
+    }
+
+    if (!hasDuration) {
+      durationSec = 600;
     }
 
     return {
@@ -174,13 +224,16 @@ export const getMeta = async function ({
       ],
     };
   } catch (err) {
+    if (isAbortError(err, signal)) {
+      return { title: "FapHouse Video", type: "movie", linkList: [] };
+    }
     // Fail-safe fallback to prevent any synopsis crashes in Vega App
     const fallbackTitle = "FapHouse Video";
     return {
       title: fallbackTitle,
       synopsis: `Watch ${fallbackTitle} on FapHouse.`,
-      image: "https://assets-nss.fhcdnmedia.online/9d3f29d8666549ad223adec08efdc848cffcf297/fap-site/default/images/favicons/favicon-96x96.png",
-      poster: "https://assets-nss.fhcdnmedia.online/9d3f29d8666549ad223adec08efdc848cffcf297/fap-site/default/images/favicons/favicon-96x96.png",
+      image: FALLBACK_ICON,
+      poster: FALLBACK_ICON,
       imdbId: "",
       type: "movie",
       tags: ["HD", "Adult"],

@@ -1,10 +1,37 @@
 import { Info, ProviderContext } from "../types";
-import { getBaseUrl, recordRedirect, rewriteToBase } from "./domain";
+import {
+  buildDesktopHeaders,
+  decodeHtmlEntities,
+  extractFinalUrl,
+  isAbortError,
+  normalizeSafeHttpUrl,
+  raceWithTimeout,
+} from "../http";
+import { getBaseUrl, isSameOrigin, recordRedirect, rewriteToBase } from "./domain";
 
 "use strict";
 
-const DEFAULT_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const MAX_META_ATTEMPTS = 2;
+const META_TIMEOUT_MS = 8000;
+
+function normalizeCookie(raw: any): string {
+  return String(raw || "")
+    .replace(/^cookie\s*:\s*/i, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .trim();
+}
+
+function parseViews(raw: any): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.max(0, Math.floor(raw));
+  }
+  if (typeof raw === "string") {
+    const cleaned = raw.replace(/,/g, "").trim();
+    const n = parseInt(cleaned, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  }
+  return 0;
+}
 
 function parseInitials(html: string): any | null {
   if (!html) return null;
@@ -28,7 +55,7 @@ function parseInitials(html: string): any | null {
         if (depth === 0) {
           try {
             return JSON.parse(html.slice(start, i + 1));
-          } catch (e) {
+          } catch {
             return null;
           }
         }
@@ -36,6 +63,30 @@ function parseInitials(html: string): any | null {
     }
   }
   return null;
+}
+
+function isNonRetryableStatus(err: any): boolean {
+  const status = err && err.response && err.response.status;
+  return status === 403 || status === 404 || status === 429;
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal && signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (signal && typeof signal.removeEventListener === "function") {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve();
+    }, ms);
+    if (signal && typeof signal.addEventListener === "function") {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
 }
 
 export const getMeta = async function ({
@@ -47,50 +98,85 @@ export const getMeta = async function ({
   signal?: AbortSignal;
   providerContext: ProviderContext;
 }): Promise<Info> {
-  const { axios, cheerio, kvStore } = providerContext || ({} as any);
+  const { axios, cheerio, kvStore, commonHeaders } = providerContext || ({} as any);
   if (!axios || !cheerio || !link) {
     return { title: "XHamster Video", type: "movie", linkList: [] };
   }
   let safeWebUrl = link || "";
 
   try {
+    if (signal && signal.aborted) {
+      return { title: "XHamster Video", type: "movie", linkList: [] };
+    }
+
     const baseUrl = await getBaseUrl(kvStore, axios);
     let targetUrl = link;
     if (!targetUrl.startsWith("http")) {
       targetUrl = `${baseUrl}${targetUrl.startsWith("/") ? "" : "/"}${targetUrl}`;
+    } else {
+      targetUrl = rewriteToBase(targetUrl, baseUrl);
     }
-    targetUrl = rewriteToBase(targetUrl, baseUrl);
     safeWebUrl = targetUrl;
 
+    const sameOrigin = isSameOrigin(targetUrl, baseUrl);
     let sessionCookie = "";
-    if (kvStore && typeof kvStore.get === "function") {
+    if (sameOrigin && kvStore && typeof kvStore.get === "function") {
       try {
-        sessionCookie = (await kvStore.get("sessionCookie")) || "";
-      } catch (e) {}
+        sessionCookie = normalizeCookie(await kvStore.get("sessionCookie"));
+      } catch {}
     }
-    const cookieHeader = String(sessionCookie || "")
-      .replace(/^cookie\s*:\s*/i, "")
-      .replace(/[\r\n\t]+/g, " ")
-      .trim();
 
-    const res = await axios.get(targetUrl, {
-      headers: {
-        "User-Agent": DEFAULT_USER_AGENT,
-        Accept:
-          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        Referer: `${baseUrl}/`,
-        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
-      },
-      signal,
-      timeout: 15000,
-      maxRedirects: 3,
+    const headers = buildDesktopHeaders(commonHeaders, {
+      Accept:
+        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      Referer: `${baseUrl}/`,
+      ...(sameOrigin && sessionCookie ? { Cookie: sessionCookie } : {}),
     });
 
-    if (res.request && res.request.responseURL) {
-      await recordRedirect(kvStore, targetUrl, res.request.responseURL);
+    // Retry once when XHamster serves an empty ~55KB JS shell without window.initials
+    let html = "";
+    let lastErr: any = null;
+    for (let attempt = 1; attempt <= MAX_META_ATTEMPTS; attempt++) {
+      if (signal && signal.aborted) {
+        return { title: "XHamster Video", type: "movie", linkList: [] };
+      }
+      try {
+        const res = await raceWithTimeout<any>(
+          axios.get(targetUrl, {
+            headers,
+            signal,
+            timeout: META_TIMEOUT_MS,
+            maxRedirects: 3,
+          }),
+          META_TIMEOUT_MS,
+          signal
+        );
+
+        const finalUrl = extractFinalUrl(res, targetUrl);
+        if (finalUrl) {
+          await recordRedirect(kvStore, targetUrl, finalUrl);
+        }
+
+        const body = res && typeof res.data === "string" ? res.data : "";
+        html = body;
+        if (body && body.includes("window.initials")) {
+          break;
+        }
+      } catch (err) {
+        lastErr = err;
+        if (isAbortError(err, signal) || isNonRetryableStatus(err)) {
+          throw err;
+        }
+      }
+      if (attempt < MAX_META_ATTEMPTS && !(signal && signal.aborted)) {
+        await abortableSleep(500, signal);
+      }
     }
 
-    const html = res.data || "";
+    if (!html) {
+      throw lastErr || new Error("Empty HTML response");
+    }
+
     const $ = cheerio.load(html);
     const initials = parseInitials(html);
     const vm = (initials && initials.videoModel) || {};
@@ -101,20 +187,21 @@ export const getMeta = async function ({
       $("meta[property='og:title']").attr("content") ||
       $("title").text().trim() ||
       "XHamster Video";
-    title = title.replace(/\s*\|\s*XHamster.*$/i, "").trim();
+    title = decodeHtmlEntities(title).replace(/\s*\|\s*XHamster.*$/i, "").trim();
 
     // Poster / Image
-    let poster =
+    const rawPoster =
       String(vm.imageURL || vm.thumbURL || "").trim() ||
       $("meta[property='og:image']").attr("content") ||
       "";
-    poster = poster.trim();
+    const poster = normalizeSafeHttpUrl(rawPoster);
 
     // Synopsis / Description
     let synopsis =
       String(vm.description || "").trim() ||
       $("meta[property='og:description']").attr("content") ||
       "";
+    synopsis = decodeHtmlEntities(synopsis).trim();
     if (!synopsis) {
       synopsis = `Watch ${title} on XHamster.`;
     }
@@ -148,12 +235,11 @@ export const getMeta = async function ({
     if (authorName && !cast.includes(authorName)) cast.push(authorName);
 
     // Views / duration / rating.
-    const views =
-      typeof vm.views === "number" ? vm.views : parseInt(vm.views, 10) || 0;
+    const views = parseViews(vm.views);
     const duration =
       typeof vm.duration === "number"
         ? vm.duration
-        : parseInt(vm.duration, 10) || 0;
+        : parseInt(String(vm.duration || "").replace(/,/g, ""), 10) || 0;
     let rating = "";
     const ratingVal =
       vm.rating && typeof vm.rating.value === "number"
@@ -189,6 +275,9 @@ export const getMeta = async function ({
       ],
     };
   } catch (err) {
+    if (isAbortError(err, signal)) {
+      return { title: "XHamster Video", type: "movie", linkList: [] };
+    }
     // Fail-safe fallback to prevent any synopsis crashes in Vega App
     const fallbackTitle = "XHamster Video";
     return {
