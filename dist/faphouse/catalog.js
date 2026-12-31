@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.8
+// @vega-version 1.0.9
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
