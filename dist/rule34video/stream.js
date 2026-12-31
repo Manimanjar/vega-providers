@@ -1,5 +1,5 @@
 // @vega-provider rule34video
-// @vega-version 2.4.13
+// @vega-version 2.4.14
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -682,10 +682,9 @@ var getStream = async function(params) {
     });
     if (rawVariants.length === 0) return [];
     rawVariants.sort((a, b) => b.rank - a.rank);
-    const resolveHeaders = {
-      "User-Agent": DESKTOP_CHROME_UA,
+    const resolveHeaders = buildDesktopHeaders(commonHeaders, {
       Referer: videoPageUrl
-    };
+    });
     for (let i = 0; i < rawVariants.length; i += 2) {
       if (signal && signal.aborted) return [];
       const batch = rawVariants.slice(i, i + 2);

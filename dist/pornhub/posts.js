@@ -1,5 +1,5 @@
 // @vega-provider pornhub
-// @vega-version 2.4.17
+// @vega-version 2.4.18
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1594,7 +1594,6 @@ function groupSeriesPosts(posts) {
 }
 
 // providers/pornhub/posts.ts
-var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://www.pornhub.org";
 var PORNHUB_HOST_RE = /(?:^|\.)pornhub\.(?:org|com|net)$/i;
 var memoryCache = { data: null, expiresAt: 0 };
@@ -1723,27 +1722,6 @@ async function getBase(kvStore, axios) {
       }
     } catch (e) {
     }
-  }
-  memoryCache.data = { pornhub: { url: DEFAULT_BASE_URL } };
-  memoryCache.expiresAt = now + 3e5;
-  if (axios && typeof axios.get === "function") {
-    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500).then(function(res) {
-      if (res && res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = Date.now() + 36e5;
-        var entry = res.data["pornhub"];
-        var cleanUrl = normalizeValidOrigin(entry && entry.url, {
-          allowedHostRe: PORNHUB_HOST_RE
-        });
-        if (cleanUrl && kvStore && typeof kvStore.set === "function") {
-          Promise.resolve(
-            kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: Date.now() + 36e5 }))
-          ).catch(function() {
-          });
-        }
-      }
-    }).catch(function() {
-    });
   }
   return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }

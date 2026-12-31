@@ -1,5 +1,5 @@
 // @vega-provider xvideos
-// @vega-version 2.4.23
+// @vega-version 2.4.24
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -1593,7 +1593,6 @@ function groupSeriesPosts(posts) {
 }
 
 // providers/xvideos/posts.ts
-var URLS_ENDPOINT = "https://raw.githubusercontent.com/Manimanjar/vega-providers/main/urls.json";
 var DEFAULT_BASE_URL = "https://www.xvideos.com";
 var XVIDEOS_HOST_RE = /(?:^|\.)xvideos\d*\.com$/i;
 var memoryCache = { data: null, expiresAt: 0 };
@@ -1654,30 +1653,6 @@ async function getBase(kvStore, axios) {
       }
     } catch (e) {
     }
-  }
-  memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
-  memoryCache.expiresAt = now + 3e5;
-  if (axios && typeof axios.get === "function") {
-    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500).then(function(res) {
-      if (res && res.data && typeof res.data === "object") {
-        memoryCache.data = res.data;
-        memoryCache.expiresAt = Date.now() + 36e5;
-        var entry = res.data["xvideos"];
-        var cleanEntry = normalizeValidOrigin(entry && entry.url, {
-          allowedHostRe: XVIDEOS_HOST_RE
-        });
-        if (cleanEntry && kvStore && typeof kvStore.set === "function") {
-          Promise.resolve(
-            kvStore.set(
-              BASE_CACHE_KEY,
-              JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 36e5 })
-            )
-          ).catch(function() {
-          });
-        }
-      }
-    }).catch(function() {
-    });
   }
   return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }

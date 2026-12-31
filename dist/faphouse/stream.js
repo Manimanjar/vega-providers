@@ -1,5 +1,5 @@
 // @vega-provider faphouse
-// @vega-version 1.0.7
+// @vega-version 1.0.8
 "use strict";
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -413,9 +413,16 @@ function buildCookieHeader(sessionCookie) {
 function unescapeJsonUrls(html) {
   return html.replace(/\\\//g, "/").replace(/\\u002f/gi, "/").replace(/\\u0026/gi, "&");
 }
+function isPreviewThumbUrl(url) {
+  return /thumb-[a-z0-9-]*\.fhcdnmedia\.online|\/heat-preview\/|\/preview\/big-|fh_heatmap_preview/i.test(
+    url
+  );
+}
 function cleanUrl(raw) {
   if (!raw || typeof raw !== "string") return "";
-  return normalizeSafeHttpUrl(decodeHtmlEntities(raw.trim()));
+  const cut = raw.trim().split(/&quot;|&apos;|&#0*34;|&#0*39;|&#x0*22;|&#x0*27;|["'<>\\\]\s]/i)[0];
+  const decoded = decodeHtmlEntities(cut).split(/["'<>\\\]\s,]/)[0];
+  return normalizeSafeHttpUrl(decoded);
 }
 function collectMediaUrls(html, ext) {
   const unescaped = unescapeJsonUrls(html);
@@ -425,10 +432,9 @@ function collectMediaUrls(html, ext) {
   let match;
   while ((match = re.exec(unescaped)) !== null) {
     const cleaned = cleanUrl(match[0]);
-    if (cleaned && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      out.push(cleaned);
-    }
+    if (!cleaned || isPreviewThumbUrl(cleaned) || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
   }
   return out;
 }
@@ -547,9 +553,12 @@ var getStream = async function({
       $("link[as='fetch'][href*='.mp4']").first().attr("href") || ""
     ].map(cleanUrl).filter(Boolean);
     const htmlMp4Urls = collectMediaUrls(html, "mp4");
-    const allMp4 = Array.from(/* @__PURE__ */ new Set([...vsMp4Urls, ...tagCandidates, ...htmlMp4Urls]));
+    const allMp4 = Array.from(/* @__PURE__ */ new Set([...vsMp4Urls, ...tagCandidates, ...htmlMp4Urls])).filter(
+      (u) => !isPreviewThumbUrl(u)
+    );
     const fullMp4 = allMp4.filter((u) => !/\/trailer\//i.test(u));
-    const rawSource = fullMp4.length > 0 ? fullMp4[0] : allMp4[0] || "";
+    const videoCdnMp4 = allMp4.filter((u) => /video-[a-z0-9-]*\.fhcdnmedia\.online/i.test(u));
+    const rawSource = fullMp4.length > 0 ? fullMp4[0] : videoCdnMp4[0] || allMp4[0] || "";
     const mp4Streams = [];
     const addedMp4Urls = /* @__PURE__ */ new Set();
     const addMp4 = (server, url, quality) => {
