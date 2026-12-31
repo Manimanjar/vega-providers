@@ -88,32 +88,7 @@ async function getBase(kvStore: any, axios: any): Promise<{ baseUrl: string; has
     } catch (e) {}
   }
 
-  // Never block cold start on urls.json; refresh opportunistically in background.
-  memoryCache.data = { xvideos: { url: DEFAULT_BASE_URL } };
-  memoryCache.expiresAt = now + 300000;
-  if (axios && typeof axios.get === "function") {
-    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500)
-      .then(function (res: any) {
-        if (res && res.data && typeof res.data === "object") {
-          memoryCache.data = res.data;
-          memoryCache.expiresAt = Date.now() + 3600000;
-          var entry = res.data["xvideos"];
-          var cleanEntry = normalizeValidOrigin(entry && entry.url, {
-            allowedHostRe: XVIDEOS_HOST_RE,
-          });
-          if (cleanEntry && kvStore && typeof kvStore.set === "function") {
-            Promise.resolve(
-              kvStore.set(
-                BASE_CACHE_KEY,
-                JSON.stringify({ url: cleanEntry, expiresAt: Date.now() + 3600000 })
-              )
-            ).catch(function () {});
-          }
-        }
-      })
-      .catch(function () {});
-  }
-
+  // Avoid un-awaited cold-start urls.json requests that leak pool threads in isolated Workers.
   return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }
 

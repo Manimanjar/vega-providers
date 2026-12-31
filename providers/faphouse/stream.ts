@@ -34,9 +34,20 @@ function unescapeJsonUrls(html: string): string {
     .replace(/\\u0026/gi, "&");
 }
 
+function isPreviewThumbUrl(url: string): boolean {
+  return /thumb-[a-z0-9-]*\.fhcdnmedia\.online|\/heat-preview\/|\/preview\/big-|fh_heatmap_preview/i.test(
+    url
+  );
+}
+
 function cleanUrl(raw: string): string {
   if (!raw || typeof raw !== "string") return "";
-  return normalizeSafeHttpUrl(decodeHtmlEntities(raw.trim()));
+  // Stop before HTML-entity-encoded quotes (&quot;, &apos;, &#34;, &#39;) or JSON delimiters.
+  const cut = raw
+    .trim()
+    .split(/&quot;|&apos;|&#0*34;|&#0*39;|&#x0*22;|&#x0*27;|["'<>\\\]\s]/i)[0];
+  const decoded = decodeHtmlEntities(cut).split(/["'<>\\\]\s,]/)[0];
+  return normalizeSafeHttpUrl(decoded);
 }
 
 function collectMediaUrls(html: string, ext: "m3u8" | "mp4"): string[] {
@@ -50,10 +61,9 @@ function collectMediaUrls(html: string, ext: "m3u8" | "mp4"): string[] {
   let match: RegExpExecArray | null;
   while ((match = re.exec(unescaped)) !== null) {
     const cleaned = cleanUrl(match[0]);
-    if (cleaned && !seen.has(cleaned)) {
-      seen.add(cleaned);
-      out.push(cleaned);
-    }
+    if (!cleaned || isPreviewThumbUrl(cleaned) || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
   }
   return out;
 }
@@ -203,9 +213,12 @@ export const getStream = async function ({
       .filter(Boolean);
 
     const htmlMp4Urls = collectMediaUrls(html, "mp4");
-    const allMp4 = Array.from(new Set([...vsMp4Urls, ...tagCandidates, ...htmlMp4Urls]));
+    const allMp4 = Array.from(new Set([...vsMp4Urls, ...tagCandidates, ...htmlMp4Urls])).filter(
+      (u) => !isPreviewThumbUrl(u)
+    );
     const fullMp4 = allMp4.filter((u) => !/\/trailer\//i.test(u));
-    const rawSource = fullMp4.length > 0 ? fullMp4[0] : allMp4[0] || "";
+    const videoCdnMp4 = allMp4.filter((u) => /video-[a-z0-9-]*\.fhcdnmedia\.online/i.test(u));
+    const rawSource = fullMp4.length > 0 ? fullMp4[0] : videoCdnMp4[0] || allMp4[0] || "";
 
     const mp4Streams: Stream[] = [];
     const addedMp4Urls = new Set<string>();

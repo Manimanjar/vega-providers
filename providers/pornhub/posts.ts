@@ -171,28 +171,7 @@ async function getBase(kvStore: any, axios: any): Promise<{ baseUrl: string; has
     } catch (e) {}
   }
 
-  memoryCache.data = { pornhub: { url: DEFAULT_BASE_URL } };
-  memoryCache.expiresAt = now + 300000;
-  if (axios && typeof axios.get === "function") {
-    raceWithTimeout(axios.get(URLS_ENDPOINT, { timeout: 2500 }), 2500)
-      .then(function (res: any) {
-        if (res && res.data && typeof res.data === "object") {
-          memoryCache.data = res.data;
-          memoryCache.expiresAt = Date.now() + 3600000;
-          var entry = res.data["pornhub"];
-          var cleanUrl = normalizeValidOrigin(entry && entry.url, {
-            allowedHostRe: PORNHUB_HOST_RE,
-          });
-          if (cleanUrl && kvStore && typeof kvStore.set === "function") {
-            Promise.resolve(
-              kvStore.set(BASE_CACHE_KEY, JSON.stringify({ url: cleanUrl, expiresAt: Date.now() + 3600000 }))
-            ).catch(function () {});
-          }
-        }
-      })
-      .catch(function () {});
-  }
-
+  // Avoid un-awaited cold-start urls.json requests that leak pool threads in isolated Workers.
   return { baseUrl: DEFAULT_BASE_URL, hasOverride: false };
 }
 

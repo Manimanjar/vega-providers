@@ -491,10 +491,10 @@ export const getStream = async function (params: {
 
     // Do not set Cookie manually here — let Vega's Cookie Jar manage same-origin
     // cookies automatically in case redirect:"manual" auto-follows cross-origin.
-    const resolveHeaders: Record<string, string> = {
-      "User-Agent": DESKTOP_CHROME_UA,
+    // Use buildDesktopHeaders so Vega's sandboxFetch doesn't merge contradictory Android CH.
+    const resolveHeaders: Record<string, string> = buildDesktopHeaders(commonHeaders, {
       Referer: videoPageUrl,
-    };
+    });
 
     // Resolve in batches of 2 to stay comfortably inside Vega's 4-thread HTTP pool.
     for (let i = 0; i < rawVariants.length; i += 2) {
